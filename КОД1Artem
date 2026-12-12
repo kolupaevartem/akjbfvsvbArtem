@@ -51,6 +51,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.hardware.biometrics.BiometricPrompt
@@ -96,6 +97,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -181,63 +184,6 @@ data class Message(val id: String, val chatId: String, val senderId: String, val
                    val replyToId: String? = null,
                    var isReadReported: Boolean = false,
                    val durationMs: Long = 0L)
-
-object Profile {
-    @Volatile var decoy: Boolean = false
-
-    fun prefs(base: String): String = if (decoy) "${base}_d" else base
-
-    fun enterDecoy(context: Context) {
-        cancelMainSchedules(context)
-        decoy = true
-        try { BackupCommunicationService.stop(context) } catch (_: Exception) {}
-        try { BackupServiceHolder.shutdown() } catch (_: Exception) {}
-        try { NotificationManagerCompat.from(context).cancelAll() } catch (_: Exception) {}
-    }
-
-    fun enterMain(context: Context) {
-        decoy = false
-        restoreMainSchedules(context)
-    }
-
-    private fun cancelMainSchedules(context: Context) {
-        val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        try {
-            val ap = context.getSharedPreferences("alarms", Context.MODE_PRIVATE)
-            ap.getString("alarm_ids", "").orEmpty().split(",").filter { it.isNotBlank() }.forEach {
-                AlarmAlertActivity.cancelAlarm(context, it)
-            }
-            val hp = context.getSharedPreferences("holidays_store", Context.MODE_PRIVATE)
-            hp.getStringSet("scheduled_codes", emptySet())?.forEach { s ->
-                val rc = s.toIntOrNull() ?: return@forEach
-                val pi = PendingIntent.getBroadcast(
-                    context, rc,
-                    Intent(context, HolidayReminderReceiver::class.java).apply { action = "HOLIDAY_REMIND" },
-                    PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
-                )
-                if (pi != null) am.cancel(pi)
-            }
-        } catch (_: Exception) {}
-    }
-
-    private fun restoreMainSchedules(context: Context) {
-        try {
-            val ap = context.getSharedPreferences("alarms", Context.MODE_PRIVATE)
-            ap.getString("alarm_ids", "").orEmpty().split(",").filter { it.isNotBlank() }.forEach { id ->
-                if (ap.getBoolean("${id}_enabled", true)) {
-                    AlarmAlertActivity.scheduleAlarmInternal(
-                        context, id,
-                        ap.getInt("${id}_hour", 0), ap.getInt("${id}_minute", 0),
-                        ap.getString("${id}_desc", "") ?: "", ap.getString("${id}_tone", null),
-                        ap.getInt("${id}_days", 0), ap.getInt("${id}_snooze", 5)
-                    )
-                }
-            }
-            HolidayNotifier.rescheduleAll(context)
-        } catch (_: Exception) {}
-    }
-}
-
 
 object DataBackup {
     private const val MAGIC = "UNIVERSAL_CHP_BACKUP"
@@ -3331,20 +3277,6 @@ object AppSettings {
     const val THEME_LIGHT = 1
     const val THEME_DARK = 2
 
-    fun isDuressEnabled(ctx: Context) = prefs(ctx).getBoolean("duress_enabled", false)
-    fun setDuressEnabled(ctx: Context, v: Boolean) { prefs(ctx).edit().putBoolean("duress_enabled", v).apply() }
-    fun getDuressLength(ctx: Context): Int = prefs(ctx).getInt("duress_len", 0)
-    fun setDuressPin(ctx: Context, pin: String?) {
-        val e = prefs(ctx).edit()
-        if (pin == null) e.remove("duress_pin").remove("duress_len")
-        else e.putString("duress_pin", hashPin(pin)).putInt("duress_len", pin.length)
-        e.apply()
-    }
-    fun verifyDuressPin(ctx: Context, entered: String): Boolean {
-        if (!isDuressEnabled(ctx)) return false
-        val s = prefs(ctx).getString("duress_pin", null) ?: return false
-        return s == hashPin(entered)
-    }
     fun isBackupVerWarnSeen(ctx: Context) = prefs(ctx).getBoolean("backup_ver_warn_seen", false)
     fun setBackupVerWarnSeen(ctx: Context, v: Boolean) { prefs(ctx).edit().putBoolean("backup_ver_warn_seen", v).apply() }
     fun isMyNamePromptShown(ctx: Context) = prefs(ctx).getBoolean("my_name_prompt_shown", false)
@@ -3378,6 +3310,12 @@ object AppSettings {
     fun isLegalAccepted(ctx: Context) = prefs(ctx).getBoolean("legal_accepted", false) && getLegalVersion(ctx) == LEGAL_VERSION
     fun setLegalAccepted(ctx: Context, v: Boolean) {
         prefs(ctx).edit().putBoolean("legal_accepted", v).putInt("legal_version", if (v) LEGAL_VERSION else 0).apply()
+    }
+
+    /** Синхронная запись — обязательно перед выходом из приложения. */
+    fun setLegalAcceptedBlocking(ctx: Context, v: Boolean) {
+        prefs(ctx).edit().putBoolean("legal_accepted", v)
+            .putInt("legal_version", if (v) LEGAL_VERSION else 0).commit()
     }
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -7847,7 +7785,8 @@ fun LegalDialog(onClose: () -> Unit) {
                 Spacer(Modifier.height(8.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = {
-                        AppSettings.setLegalAccepted(context, false) // <--- ДОБАВЛЯЕМ ЭТУ СТРОКУ
+                        AppSettings.setLegalAcceptedBlocking(context, false)
+                        LegalState.open()
                         exitApp()
                     }, modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
@@ -7906,7 +7845,6 @@ fun PinLockScreen(onUnlock: () -> Unit) {
     }
     val pinPresent = remember { AppSettings.getPinCode(context) != null }
     val pinLength = remember { AppSettings.getPinLength(context) }
-    val duressLength = remember { AppSettings.getDuressLength(context) }
     val bioEnabled = remember { AppSettings.isBiometricEnabled(context) }
 
     LaunchedEffect(remainingMs > 0L) {
@@ -7923,15 +7861,8 @@ fun PinLockScreen(onUnlock: () -> Unit) {
 
     fun tryUnlock() {
         if (isLockedOut) return
-        if (AppSettings.verifyDuressPin(context, pin)) {
-            PinLockout.resetOnSuccess(context)
-            Profile.enterDecoy(context)
-            onUnlock()
-            return
-        }
         if (pinPresent && AppSettings.verifyPin(context, pin)) {
             PinLockout.resetOnSuccess(context)
-            Profile.enterMain(context)
             onUnlock()
         } else {
             PinLockout.registerFailedAttempt(context)
@@ -7954,7 +7885,6 @@ fun PinLockScreen(onUnlock: () -> Unit) {
                 object : BiometricPrompt.AuthenticationCallback() {
                     override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
                         PinLockout.resetOnSuccess(context)
-                        Profile.enterMain(context)
                         onUnlock()
                     }
                 })
@@ -7994,10 +7924,8 @@ fun PinLockScreen(onUnlock: () -> Unit) {
                         onValueChange = { v ->
                             pin = v.filter { it.isDigit() }.take(8)
                             error = false
-                            val fullMain = pinLength > 0 && pin.length == pinLength
-                            val fullDuress = duressLength > 0 && pin.length == duressLength
-                            if ((fullMain && AppSettings.verifyPin(context, pin)) ||
-                                (fullDuress && AppSettings.verifyDuressPin(context, pin)))
+                            if (pinPresent && pinLength > 0 && pin.length == pinLength &&
+                                AppSettings.verifyPin(context, pin))
                                 tryUnlock()
                         },
                         label = { Text(L.t("pin_enter")) },
@@ -8065,6 +7993,9 @@ fun UniversalApp() {
         }
     }
     val showLegal by LegalState.shouldShow.collectAsState()
+    LaunchedEffect(Unit) {
+        if (!AppSettings.isLegalAccepted(context)) LegalState.open()
+    }
 
     if (!unlocked) { PinLockScreen(onUnlock = { unlocked = true }); return }
 
@@ -9094,6 +9025,7 @@ fun AddEditNoteScreen(initialNote: Note?, onSave: (Note) -> Unit, onCancel: () -
         }
 
         // -- Единое поле: заголовок + текст + картинки без границ --
+        val textFocus = remember { mutableMapOf<Int, FocusRequester>() }
         Column(
             Modifier.fillMaxWidth().weight(1f).verticalScroll(scroll)
                 .padding(vertical = 4.dp)
@@ -9149,7 +9081,9 @@ fun AddEditNoteScreen(initialNote: Note?, onSave: (Note) -> Unit, onCancel: () -
                         },
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 44.dp)
                             .padding(vertical = 4.dp)
+                            .focusRequester(textFocus.getOrPut(i) { FocusRequester() })
                             .onFocusChanged { fs ->
                                 if (fs.isFocused) activeTextIdx = i
                                 else if (activeTextIdx == i) activeTextIdx = -1
@@ -9173,7 +9107,18 @@ fun AddEditNoteScreen(initialNote: Note?, onSave: (Note) -> Unit, onCancel: () -
                 }
             }
 
-            Spacer(Modifier.height(40.dp))
+            Box(
+                Modifier.fillMaxWidth().heightIn(min = 240.dp)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {
+                        val idx = blocks.indexOfLast { it.type == "text" }
+                        if (idx >= 0) {
+                            try { textFocus[idx]?.requestFocus() } catch (_: Exception) {}
+                        }
+                    }
+            )
         }
     }
 
@@ -10125,8 +10070,6 @@ fun SettingsScreen() {
     var bioEnabled by remember { mutableStateOf(AppSettings.isBiometricEnabled(context)) }
     var showResetDialog by remember { mutableStateOf(false) }
     var showPinDialog by remember { mutableStateOf(false) }
-    var showDuressDialog by remember { mutableStateOf(false) }
-    var duressEnabled by remember { mutableStateOf(AppSettings.isDuressEnabled(context)) }
     var chatAutoConnectMode by remember { mutableStateOf(AppSettings.getChatAutoConnectMode(context)) }
     var showAutoConnectDialog by remember { mutableStateOf(false) }
 
@@ -10381,15 +10324,6 @@ fun SettingsScreen() {
                 Spacer(Modifier.height(10.dp))
                 Button(onClick = { showPinDialog = true }, modifier = Modifier.fillMaxWidth()) {
                     Text(L.t("sec_pin_change"), fontSize = 13.sp) }
-                Spacer(Modifier.height(10.dp))
-                SettingsToggle(L.t("sec_duress"), duressEnabled) { en ->
-                    if (en) showDuressDialog = true
-                    else {
-                        duressEnabled = false
-                        AppSettings.setDuressEnabled(context, false)
-                        AppSettings.setDuressPin(context, null)
-                    } }
-                Text(L.t("sec_duress_info"), fontSize = 11.sp, color = Color.Gray)
                 Spacer(Modifier.height(18.dp))
                 SettingsToggle(L.t("sec_bio"), bioEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) { en ->
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -10504,10 +10438,6 @@ fun SettingsScreen() {
         }) { Text(L.t("reset_btn"), color = MaterialTheme.colorScheme.error) } },
         dismissButton = { TextButton(onClick = { showResetDialog = false }) { Text(L.t("cancel")) } })
 
-    if (showDuressDialog) DuressPinDialog(
-        onClose = { showDuressDialog = false },
-        onSet = { duressEnabled = true; showDuressDialog = false })
-
 
     if (showPinDialog) PinSetupDialog(
         onClose = { showPinDialog = false },
@@ -10590,7 +10520,12 @@ private fun PinSetupDialog(onClose: () -> Unit, onSet: () -> Unit) {
 
 @Composable
 private fun SettingsSection(title: String, content: @Composable ColumnScope.() -> Unit) {
-    val isDark = isSystemInDarkTheme()
+    val themeMode by ThemeState.theme.collectAsState()
+    val isDark = when (themeMode) {
+        AppSettings.THEME_LIGHT -> false
+        AppSettings.THEME_DARK -> true
+        else -> isSystemInDarkTheme()
+    }
     // Слегка алый фон — заметно, но не перебивает контент
     val sectionBg = if (isDark)
         Color(0xFF3A1414)   // тёмно-алый для тёмной темы
@@ -14995,6 +14930,23 @@ class CountdownWidgetService : Service() {
     @Volatile private var scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var tickJob: Job? = null
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        try { CountdownWidgetProvider.updateAll(applicationContext) } catch (_: Exception) {}
+        try {
+            val restart = Intent(applicationContext, CountdownWidgetService::class.java)
+            val flags = PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+            val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                PendingIntent.getForegroundService(this, 2, restart, flags)
+            else PendingIntent.getService(this, 2, restart, flags)
+            val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val at = System.currentTimeMillis() + 1500L
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+            else am.set(AlarmManager.RTC_WAKEUP, at, pi)
+        } catch (_: Exception) {}
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -15081,49 +15033,4 @@ private fun formatCountdownWidgetText(diffMs: Long, daysWord: String): String {
     sb.append('\u00A0').append('\u00A0')
     sb.append("%02d\u00A0%s".format(s, wS))
     return sb.toString()
-}
-
-
-@Composable
-private fun DuressPinDialog(onClose: () -> Unit, onSet: () -> Unit) {
-    val context = LocalContext.current
-    var step by remember { mutableStateOf(0) }
-    var first by remember { mutableStateOf("") }
-    var pin by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf("") }
-    Dialog(onDismissRequest = onClose) {
-        Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface, tonalElevation = 6.dp) {
-            Column(Modifier.padding(20.dp)) {
-                Text(if (step == 0) L.t("duress_new") else L.t("pin_repeat"),
-                    fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(12.dp))
-                OutlinedTextField(pin, { v -> pin = v.filter { it.isDigit() }.take(8); error = "" },
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                    singleLine = true, modifier = Modifier.fillMaxWidth())
-                if (error.isNotEmpty()) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(error, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
-                }
-                Spacer(Modifier.height(16.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = onClose, modifier = Modifier.weight(1f)) { Text(L.t("cancel")) }
-                    Button(onClick = {
-                        when {
-                            pin.length < 4 -> error = L.t("pin_short")
-                            AppSettings.verifyPin(context, pin) -> error = L.t("duress_same_as_main")
-                            step == 0 -> { first = pin; pin = ""; step = 1 }
-                            pin != first -> { error = L.t("pin_mismatch"); pin = ""; step = 0; first = "" }
-                            else -> {
-                                AppSettings.setDuressPin(context, pin)
-                                AppSettings.setDuressEnabled(context, true)
-                                Toast.makeText(context, L.t("duress_saved"), Toast.LENGTH_SHORT).show()
-                                onSet()
-                            }
-                        }
-                    }, modifier = Modifier.weight(1f)) { Text(if (step == 0) ">" else L.t("save")) }
-                }
-            }
-        }
-    }
 }
