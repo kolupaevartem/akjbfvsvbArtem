@@ -183,30 +183,60 @@ data class Message(val id: String, val chatId: String, val senderId: String, val
                    val durationMs: Long = 0L)
 
 object DataExporter {
-    fun buildExportText(context: Context): String {
+    suspend fun buildExportText(context: Context): String {
         val sb = StringBuilder()
         sb.appendLine("=== UNIVERSAL EXPORT ===")
         sb.appendLine("date=${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US).format(java.util.Date())}")
+
         sb.appendLine("\n=== EVENTS ===")
-        context.getSharedPreferences("holidays_store", Context.MODE_PRIVATE).getString("list", "")?.let { sb.appendLine(it) }
+        context.getSharedPreferences("holidays_store", Context.MODE_PRIVATE)
+            .getString("list", "")?.let { sb.appendLine(it) }
+
         sb.appendLine("\n=== ALARMS ===")
-        context.getSharedPreferences("alarms", Context.MODE_PRIVATE).all.forEach { (k, v) -> sb.appendLine("$k=$v") }
+        context.getSharedPreferences("alarms", Context.MODE_PRIVATE).all.forEach { (k, v) ->
+            sb.appendLine("$k=$v")
+        }
+
         sb.appendLine("\n=== SETTINGS ===")
-        context.getSharedPreferences("app_settings", Context.MODE_PRIVATE).all.forEach { (k, v) -> sb.appendLine("$k=$v") }
+        context.getSharedPreferences("app_settings", Context.MODE_PRIVATE).all.forEach { (k, v) ->
+            sb.appendLine("$k=$v")
+        }
+
         sb.appendLine("\n=== CHATS ===")
-        context.getSharedPreferences("backup_chat_storage", Context.MODE_PRIVATE).all.forEach { (k, v) -> sb.appendLine("$k=$v") }
+        context.getSharedPreferences("backup_chat_storage", Context.MODE_PRIVATE).all.forEach { (k, v) ->
+            sb.appendLine("$k=$v")
+        }
+
         sb.appendLine("\n=== NOTES ===")
         try {
-            val dsFile = java.io.File(context.filesDir, "datastore/notes.preferences_pb")
-            if (dsFile.exists()) sb.appendLine("notes: stored in DataStore, size=${dsFile.length()} bytes")
-        } catch (_: Exception) {}
+            val notes = context.dataStore.data.first()[stringPreferencesKey("notes_list")] ?: ""
+            sb.appendLine(notes)
+        } catch (e: Exception) {
+            sb.appendLine("error=${e.message}")
+        }
+
         return sb.toString()
     }
-    fun writeToFile(context: Context, dest: java.io.File): Boolean = try {
-        dest.writeText(buildExportText(context)); true
-    } catch (_: Exception) { false }
-}
 
+    suspend fun writeToUri(context: Context, uri: Uri): Boolean {
+        return try {
+            val text = buildExportText(context)
+            context.contentResolver.openOutputStream(uri)?.use { os ->
+                os.write(text.toByteArray(Charsets.UTF_8))
+                true
+            } ?: false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun writeToFile(context: Context, dest: File): Boolean = try {
+        dest.writeText(buildExportText(context))
+        true
+    } catch (_: Exception) {
+        false
+    }
+}
 data class Holiday(
     val id: String,
     val title: String,
@@ -268,12 +298,16 @@ object HolidayNotifier {
 
     fun isOccurrence(h: Holiday, y: Int, m: Int, d: Int): Boolean {
         val base = java.util.Calendar.getInstance().apply {
-            clear(); set(h.year.takeIf { it > 0 } ?: y, h.month - 1, h.day)
+            clear()
+            set(h.year.takeIf { it > 0 } ?: y, h.month - 1, h.day, 12, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
         }
         val target = java.util.Calendar.getInstance().apply {
-            clear(); set(y, m - 1, d)
+            clear()
+            set(y, m - 1, d, 12, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
         }
-        val diffDays = ((target.timeInMillis - base.timeInMillis) / 86_400_000L)
+        val diffDays = Math.round((target.timeInMillis - base.timeInMillis) / 86_400_000.0)
         if (diffDays < 0) return false
         return when (h.repeatMode) {
             0 -> h.year == y && h.month == m && h.day == d
@@ -284,33 +318,76 @@ object HolidayNotifier {
             else -> false
         }
     }
-
     /** Даты вхождений повторяющегося события (полночь), начиная с now, не дальше горизонта. */
     private fun nextOccurrences(h: Holiday, now: Long, horizonDays: Int, limit: Int): List<Long> {
-        if (h.repeatMode == 0) return emptyList()
-        val base = java.util.Calendar.getInstance().apply {
-            clear()
-            set(h.year.takeIf { it > 0 } ?: java.util.Calendar.getInstance().get(java.util.Calendar.YEAR),
-                h.month - 1, h.day)
-        }
+        if (h.repeatMode == 0 || limit <= 0) return emptyList()
         val out = mutableListOf<Long>()
-        val cal = java.util.Calendar.getInstance().apply { timeInMillis = base.timeInMillis }
+        val start = startOfDay(now)
         val horizon = now + horizonDays * 86_400_000L
+        val baseYear = h.year.takeIf { it > 0 }
+            ?: java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)
+        val nowCal = java.util.Calendar.getInstance()
         var guard = 0
-        while (cal.timeInMillis <= horizon && out.size < limit && guard < 500) {
-            guard++
-            if (cal.timeInMillis >= startOfDay(now)) out.add(cal.timeInMillis)
-            when (h.repeatMode) {
-                1 -> cal.add(java.util.Calendar.YEAR, 1)
-                2 -> cal.add(java.util.Calendar.DAY_OF_YEAR, 7)
-                3 -> cal.add(java.util.Calendar.MONTH, 1)
-                4 -> cal.add(java.util.Calendar.DAY_OF_YEAR, h.repeatN.coerceAtLeast(1))
-                else -> break
+
+        fun addIfValid(c: java.util.Calendar) {
+            val max = c.getActualMaximum(java.util.Calendar.DAY_OF_MONTH)
+            if (h.day > max) return
+            c.set(java.util.Calendar.DAY_OF_MONTH, h.day)
+            c.set(java.util.Calendar.HOUR_OF_DAY, 12)
+            c.set(java.util.Calendar.MINUTE, 0)
+            c.set(java.util.Calendar.SECOND, 0)
+            c.set(java.util.Calendar.MILLISECOND, 0)
+            if (c.timeInMillis in start..horizon && out.size < limit) out.add(c.timeInMillis)
+        }
+
+        when (h.repeatMode) {
+            1 -> {
+                var y = maxOf(baseYear, nowCal.get(java.util.Calendar.YEAR))
+                while (out.size < limit && guard < 500) {
+                    guard++
+                    val c = java.util.Calendar.getInstance().apply {
+                        clear(); set(y, h.month - 1, 1, 12, 0, 0)
+                    }
+                    addIfValid(c)
+                    if (c.timeInMillis > horizon) break
+                    y++
+                }
+            }
+            3 -> {
+                var y = baseYear
+                var m = h.month - 1
+                if (y < nowCal.get(java.util.Calendar.YEAR) ||
+                    (y == nowCal.get(java.util.Calendar.YEAR) && m < nowCal.get(java.util.Calendar.MONTH))) {
+                    y = nowCal.get(java.util.Calendar.YEAR)
+                    m = nowCal.get(java.util.Calendar.MONTH)
+                }
+                while (out.size < limit && guard < 500) {
+                    guard++
+                    val c = java.util.Calendar.getInstance().apply {
+                        clear(); set(y, m, 1, 12, 0, 0)
+                    }
+                    addIfValid(c)
+                    if (c.timeInMillis > horizon) break
+                    m++
+                    if (m > 11) { m = 0; y++ }
+                }
+            }
+            2, 4 -> {
+                val step = if (h.repeatMode == 2) 7 else h.repeatN.coerceAtLeast(1)
+                val c = java.util.Calendar.getInstance().apply {
+                    clear()
+                    set(baseYear, h.month - 1, h.day, 12, 0, 0)
+                    set(java.util.Calendar.MILLISECOND, 0)
+                }
+                while (c.timeInMillis <= horizon && out.size < limit && guard < 500) {
+                    guard++
+                    if (c.timeInMillis >= start) out.add(c.timeInMillis)
+                    c.add(java.util.Calendar.DAY_OF_YEAR, step)
+                }
             }
         }
         return out
     }
-
     private fun startOfDay(ms: Long): Long =
         java.util.Calendar.getInstance().apply {
             timeInMillis = ms
@@ -327,13 +404,13 @@ object HolidayNotifier {
         return d.timeInMillis
     }
 
-    fun pi(c: Context, h: Holiday, i: Int): PendingIntent =
+    fun pi(c: Context, h: Holiday, i: Int, rc: Int = code(h, i)): PendingIntent =
         PendingIntent.getBroadcast(
-            c, code(h, i),
+            c, rc,
             Intent(c, HolidayReminderReceiver::class.java).apply {
                 action = "HOLIDAY_REMIND"
                 putExtra("title", h.title)
-                putExtra("nid", code(h, i))
+                putExtra("nid", rc)
                 putExtra("day", h.day)
                 putExtra("month", h.month)
                 putExtra("year", h.year)
@@ -341,22 +418,40 @@ object HolidayNotifier {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-
     fun rescheduleAll(c: Context) {
         val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val cancelIntent = Intent(c, HolidayReminderReceiver::class.java).apply { action = "HOLIDAY_REMIND" }
+
         p(c).getStringSet(CODES, emptySet())?.forEach { old ->
             val rc = old.toIntOrNull() ?: return@forEach
             try {
-                am.cancel(PendingIntent.getBroadcast(
-                    c, rc, Intent(c, HolidayReminderReceiver::class.java).apply { action = "HOLIDAY_REMIND" },
+                val pi = PendingIntent.getBroadcast(
+                    c, rc, cancelIntent,
                     PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
-                ))
+                )
+                if (pi != null) am.cancel(pi)
             } catch (_: Exception) {}
         }
+
+        val all = HolidayStore.load(c)
+
+        // Чистим и старые дефолтные коды, если они остались от прошлой версии
+        all.forEach { h ->
+            h.reminders.forEachIndexed { i, _ ->
+                try {
+                    val pi = PendingIntent.getBroadcast(
+                        c, code(h, i), cancelIntent,
+                        PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    if (pi != null) am.cancel(pi)
+                } catch (_: Exception) {}
+            }
+        }
+
         val now = System.currentTimeMillis()
         val codes = mutableSetOf<String>()
 
-        HolidayStore.load(c).forEach { h ->
+        all.forEach { h ->
             if (h.repeatMode == 0) {
                 h.reminders.forEachIndexed { i, at ->
                     if (at <= now) return@forEachIndexed
@@ -369,14 +464,13 @@ object HolidayNotifier {
                         val at = combineDayAndTime(occDay, remAt)
                         if (at <= now) return@forEachIndexed
                         val rc = h.id.hashCode() * 1000 + occIdx * 10 + i
-                        scheduleAt(c, am, rc, at, pi(c, h, i), codes)
+                        scheduleAt(c, am, rc, at, pi(c, h, i, rc), codes)
                     }
                 }
             }
         }
         p(c).edit().putStringSet(CODES, codes).apply()
     }
-
     private fun scheduleAt(c: Context, am: AlarmManager, rc: Int, at: Long,
                            intent: PendingIntent, codes: MutableSet<String>) {
         try {
@@ -562,7 +656,7 @@ private fun openAttachment(context: Context, path: String) {
             context.startActivity(intent)
         } catch (e: android.content.ActivityNotFoundException) {
             Log.e("openAttachment", "no app for $mime", e)
-            Toast.makeText(context, "Нет приложения для $mime", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, L.f("no_app_for_mime", mime), Toast.LENGTH_SHORT).show()
         }
     } catch (e: Exception) {
         Log.e("openAttachment", "failed: ${e.message}", e)
@@ -647,6 +741,38 @@ object L {
     private val T: Map<String, Map<String, String>> = mapOf(
 
         "ru" to mapOf(
+            "storage_title" to "Хранилище",
+            "storage_total" to "Всего занято: %s",
+            "storage_received" to "Полученные файлы (чаты)",
+            "storage_notes" to "Вложения заметок",
+            "storage_voice" to "Голосовые сообщения",
+            "storage_repack" to "Временные файлы (видео)",
+            "storage_cache" to "Весь кэш",
+            "storage_prefs" to "Настройки и сообщения",
+            "storage_datastore" to "Заметки (база данных)",
+            "storage_all" to "Все файлы приложения",
+            "storage_w_received" to "Все фото, видео и файлы из чатов будут удалены. Сами сообщения останутся, но вложения станут недоступны.",
+            "storage_w_notes" to "Все картинки из заметок будут удалены. Сами заметки останутся, но изображения станут недоступны.",
+            "storage_w_voice" to "Все записи голосовых сообщений будут удалены.",
+            "storage_w_repack" to "Будут удалены временные файлы перепаковки видео. Это безопасно.",
+            "storage_w_cache" to "Будет удалён весь кэш приложения. Это безопасно, но некоторые данные загрузятся заново.",
+            "storage_w_prefs" to "ВНИМАНИЕ: будут удалены ВСЕ настройки, сообщения чатов и данные будильников. Это нельзя отменить!",
+            "storage_w_datastore" to "ВНИМАНИЕ: будут удалены ВСЕ заметки. Это нельзя отменить!",
+            "storage_w_all" to "ВНИМАНИЕ: будут удалены ВСЕ файлы приложения. Это нельзя отменить!",
+            "storage_autoclean" to "Автоочистка файлов старше:",
+            "storage_autoclean_off" to "Выключена",
+            "storage_days" to "%d дней",
+            "storage_autoclean_setup" to "Настроить автоочистку",
+            "storage_clear_q" to "Очистить: %s?",
+            "storage_autoclean_title" to "Автоочистка",
+            "storage_autoclean_desc" to "Автоматически удалять файлы старше:",
+            "storage_off" to "Выключено",
+            "storage_delete_all" to "УДАЛИТЬ ВСЁ",
+            "widget_cd_channel" to "Виджет отсчёта",
+            "widget_cd_channel_desc" to "Обновление числа дней в виджете",
+            "widget_cd_title" to "Идёт отсчёт",
+            "widget_cd_text" to "Виджет отсчёта активен",
+            "no_app_for_mime" to "Нет приложения для %s",
             "holiday_repeat_mode" to "Повторение",
             "holiday_repeat_none" to "Без повторения",
             "holiday_repeat_yearly" to "Ежегодно",
@@ -667,7 +793,6 @@ object L {
             "calendar_place_hint" to "Поиск города или страны",
             "delete_event_q" to "Удалить «%s»?",
             "day_len_fmt" to "%d ч %d мин",
-            "holiday_title_empty" to "Введите название события",
             "size_gb" to "%.2f ГБ",
             "alarm_tone_silent" to "Без звука",
             "autoconnect" to "Автоподключение",
@@ -740,7 +865,7 @@ object L {
             "chat_select_all" to "Выбрать все",
             "chat_download_video" to "Скачать видео",
             "chat_video_saved" to "Видео сохранено",
-            "bk_connect_btn" to "Подключиться", "bk_chat_btn" to "Чат",
+            "bk_chat_btn" to "Чат",
             "skip" to "Пропустить",
             "my_name_dialog_title" to "Как вас будут видеть другие?",
             "my_name_dialog_text" to "Это имя собеседники увидят в списке устройств и в чате. Его можно изменить в любой момент в настройках.",
@@ -1015,6 +1140,38 @@ object L {
         ),
 
         "en" to mapOf(
+            "storage_title" to "Storage",
+            "storage_total" to "Total used: %s",
+            "storage_received" to "Received files (chats)",
+            "storage_notes" to "Note attachments",
+            "storage_voice" to "Voice messages",
+            "storage_repack" to "Temporary files (video)",
+            "storage_cache" to "All cache",
+            "storage_prefs" to "Settings and messages",
+            "storage_datastore" to "Notes (database)",
+            "storage_all" to "All app files",
+            "storage_w_received" to "All photos, videos and files from chats will be deleted. Messages remain, but attachments become unavailable.",
+            "storage_w_notes" to "All images from notes will be deleted. Notes remain, but images become unavailable.",
+            "storage_w_voice" to "All voice message recordings will be deleted.",
+            "storage_w_repack" to "Temporary video repack files will be deleted. This is safe.",
+            "storage_w_cache" to "All app cache will be deleted. This is safe, but some data will load again.",
+            "storage_w_prefs" to "WARNING: ALL settings, chat messages and alarm data will be deleted. This cannot be undone!",
+            "storage_w_datastore" to "WARNING: ALL notes will be deleted. This cannot be undone!",
+            "storage_w_all" to "WARNING: ALL app files will be deleted. This cannot be undone!",
+            "storage_autoclean" to "Auto-clean files older than:",
+            "storage_autoclean_off" to "Disabled",
+            "storage_days" to "%d days",
+            "storage_autoclean_setup" to "Configure auto-clean",
+            "storage_clear_q" to "Clear: %s?",
+            "storage_autoclean_title" to "Auto-clean",
+            "storage_autoclean_desc" to "Automatically delete files older than:",
+            "storage_off" to "Off",
+            "storage_delete_all" to "DELETE ALL",
+            "widget_cd_channel" to "Countdown widget",
+            "widget_cd_channel_desc" to "Updating day count in the widget",
+            "widget_cd_title" to "Countdown running",
+            "widget_cd_text" to "Countdown widget is active",
+            "no_app_for_mime" to "No app for %s",
             "holiday_repeat_mode" to "Repeat",
             "holiday_repeat_none" to "No repeat",
             "holiday_repeat_yearly" to "Yearly",
@@ -1035,7 +1192,6 @@ object L {
             "calendar_place_hint" to "Search city or country",
             "delete_event_q" to "Delete «%s»?",
             "day_len_fmt" to "%d h %d min",
-            "holiday_title_empty" to "Enter event title",
             "size_gb" to "%.2f GB",
             "alarm_tone_silent" to "Silent",
             "autoconnect" to "Auto-connect",
@@ -1054,12 +1210,6 @@ object L {
             "holiday_melody_notification" to "Notification",
             "holiday_melody_alarm" to "Alarm",
             "calendar" to "Calendar",
-            "calendar_events" to "Events",
-            "calendar_add_event" to "Add event",
-            "calendar_new_event" to "New event",
-            "calendar_edit_event" to "Edit event",
-            "calendar_no_events" to "No events",
-            "event_reminder" to "Event",
             "calendar_place" to "Place: %s",
             "calendar_change_place" to "Change",
             "holiday_title" to "Event title",
@@ -1113,7 +1263,7 @@ object L {
             "chat_download_video" to "Download video",
             "chat_video_saved" to "Video saved",
             "backup_update" to "New device discovery interval",
-            "bk_connect_btn" to "Connect", "bk_chat_btn" to "Chat",
+            "bk_chat_btn" to "Chat",
             "skip" to "Skip",
             "my_name_dialog_title" to "How will others see you?",
             "my_name_dialog_text" to "Peers will see this name in the device list and in chats. You can change it anytime in Settings.",
@@ -1388,6 +1538,38 @@ object L {
         ),
 
         "be" to mapOf(
+            "storage_title" to "Сховішча",
+            "storage_total" to "Усяго занята: %s",
+            "storage_received" to "Атрыманыя файлы (чаты)",
+            "storage_notes" to "Укладанні нататак",
+            "storage_voice" to "Галасавыя паведамленні",
+            "storage_repack" to "Часовыя файлы (відэа)",
+            "storage_cache" to "Увесь кэш",
+            "storage_prefs" to "Налады і паведамленні",
+            "storage_datastore" to "Нататкі (база даных)",
+            "storage_all" to "Усе файлы праграмы",
+            "storage_w_received" to "Усе фота, відэа і файлы з чатаў будуць выдалены. Паведамленні застануцца, але ўкладанні стануць недаступны.",
+            "storage_w_notes" to "Усе малюнкі з нататак будуць выдалены. Нататкі застануцца, але выявы стануць недаступны.",
+            "storage_w_voice" to "Усе запісы галасавых паведамленняў будуць выдалены.",
+            "storage_w_repack" to "Будуць выдалены часовыя файлы перапакоўкі відэа. Гэта бяспечна.",
+            "storage_w_cache" to "Будзе выдалены ўвесь кэш праграмы. Гэта бяспечна, але некаторыя даныя загрузяцца зноў.",
+            "storage_w_prefs" to "УВАГА: будуць выдалены УСЕ налады, паведамленні чатаў і даныя будзільнікаў. Гэта нельга адмяніць!",
+            "storage_w_datastore" to "УВАГА: будуць выдалены УСЕ нататкі. Гэта нельга адмяніць!",
+            "storage_w_all" to "УВАГА: будуць выдалены УСЕ файлы праграмы. Гэта нельга адмяніць!",
+            "storage_autoclean" to "Аўтаачыстка файлаў старэйшых за:",
+            "storage_autoclean_off" to "Выключана",
+            "storage_days" to "%d дзён",
+            "storage_autoclean_setup" to "Наладзіць аўтаачыстку",
+            "storage_clear_q" to "Ачысціць: %s?",
+            "storage_autoclean_title" to "Аўтаачыстка",
+            "storage_autoclean_desc" to "Аўтаматычна выдаляць файлы старэйшыя за:",
+            "storage_off" to "Выключана",
+            "storage_delete_all" to "ВЫДАЛІЦЬ УСЁ",
+            "widget_cd_channel" to "Віджэт адліку",
+            "widget_cd_channel_desc" to "Абнаўленне колькасці дзён у віджэце",
+            "widget_cd_title" to "Ідзе адлік",
+            "widget_cd_text" to "Віджэт адліку актыўны",
+            "no_app_for_mime" to "Няма праграмы для %s",
             "holiday_repeat_mode" to "Паўтарэнне",
             "holiday_repeat_none" to "Без паўтарэння",
             "holiday_repeat_yearly" to "Штогод",
@@ -1408,7 +1590,6 @@ object L {
             "calendar_place_hint" to "Пошук горада ці краіны",
             "delete_event_q" to "Выдаліць «%s»?",
             "day_len_fmt" to "%d г %d хв",
-            "holiday_title_empty" to "Увядзіце назву падзеі",
             "size_gb" to "%.2f ГБ",
             "alarm_tone_silent" to "Без гуку",
             "autoconnect" to "Аўтападключэнне",
@@ -1480,7 +1661,7 @@ object L {
             "chat_download_video" to "Спампаваць відэа",
             "chat_video_saved" to "Відэа захавана",
             "backup_update" to "Інтэрвал пошуку новых прылад",
-            "bk_connect_btn" to "Падключыцца", "bk_chat_btn" to "Чат",
+            "bk_chat_btn" to "Чат",
             "skip" to "Прапусціць",
             "my_name_dialog_title" to "Як вас будуць бачыць іншыя?",
             "my_name_dialog_text" to "Гэта імя суразмоўцы ўбачаць у спісе прылад і ў чаце. Яго можна змяніць у любы момант у наладах.",
@@ -1755,7 +1936,39 @@ object L {
         ),
 
         "uk" to mapOf(
-                "holiday_repeat_mode" to "Повторення",
+            "storage_title" to "Сховище",
+            "storage_total" to "Всього зайнято: %s",
+            "storage_received" to "Отримані файли (чати)",
+            "storage_notes" to "Вкладення нотаток",
+            "storage_voice" to "Голосові повідомлення",
+            "storage_repack" to "Тимчасові файли (відео)",
+            "storage_cache" to "Весь кеш",
+            "storage_prefs" to "Налаштування та повідомлення",
+            "storage_datastore" to "Нотатки (база даних)",
+            "storage_all" to "Усі файли програми",
+            "storage_w_received" to "Усі фото, відео та файли з чатів буде видалено. Повідомлення залишаться, але вкладення стануть недоступні.",
+            "storage_w_notes" to "Усі зображення з нотаток буде видалено. Нотатки залишаться, але зображення стануть недоступні.",
+            "storage_w_voice" to "Усі записи голосових повідомлень буде видалено.",
+            "storage_w_repack" to "Буде видалено тимчасові файли перепакування відео. Це безпечно.",
+            "storage_w_cache" to "Буде видалено весь кеш програми. Це безпечно, але деякі дані завантажаться знову.",
+            "storage_w_prefs" to "УВАГА: буде видалено ВСІ налаштування, повідомлення чатів і дані будильників. Це не можна скасувати!",
+            "storage_w_datastore" to "УВАГА: буде видалено ВСІ нотатки. Це не можна скасувати!",
+            "storage_w_all" to "УВАГА: буде видалено ВСІ файли програми. Це не можна скасувати!",
+            "storage_autoclean" to "Автоочищення файлів старіших за:",
+            "storage_autoclean_off" to "Вимкнено",
+            "storage_days" to "%d днів",
+            "storage_autoclean_setup" to "Налаштувати автоочищення",
+            "storage_clear_q" to "Очистити: %s?",
+            "storage_autoclean_title" to "Автоочищення",
+            "storage_autoclean_desc" to "Автоматично видаляти файли старіші за:",
+            "storage_off" to "Вимкнено",
+            "storage_delete_all" to "ВИДАЛИТИ ВСЕ",
+            "widget_cd_channel" to "Віджет відліку",
+            "widget_cd_channel_desc" to "Оновлення кількості днів у віджеті",
+            "widget_cd_title" to "Йде відлік",
+            "widget_cd_text" to "Віджет відліку активний",
+            "no_app_for_mime" to "Немає програми для %s",
+            "holiday_repeat_mode" to "Повторення",
             "holiday_repeat_none" to "Без повторення",
             "holiday_repeat_yearly" to "Щорічно",
             "holiday_repeat_weekly" to "Щотижня",
@@ -1775,7 +1988,6 @@ object L {
             "calendar_place_hint" to "Пошук міста або країни",
             "delete_event_q" to "Видалити «%s»?",
             "day_len_fmt" to "%d год %d хв",
-            "holiday_title_empty" to "Введіть назву події",
             "size_gb" to "%.2f ГБ",
             "alarm_tone_silent" to "Без звуку",
             "autoconnect" to "Автопідключення",
@@ -1847,7 +2059,7 @@ object L {
             "chat_download_video" to "Завантажити відео",
             "chat_video_saved" to "Відео збережено",
             "backup_update" to "Інтервал пошуку нових пристроїв",
-            "bk_connect_btn" to "Підключитися", "bk_chat_btn" to "Чат",
+            "bk_chat_btn" to "Чат",
             "skip" to "Пропустити",
             "my_name_dialog_title" to "Як вас бачитимуть інші?",
             "my_name_dialog_text" to "Це ім'я співрозмовники побачать у списку пристроїв і в чаті. Його можна змінити в будь-який момент у налаштуваннях.",
@@ -2122,6 +2334,38 @@ object L {
         ),
 
         "kk" to mapOf(
+            "storage_title" to "Қойма",
+            "storage_total" to "Барлығы қолданылуда: %s",
+            "storage_received" to "Алынған файлдар (чаттар)",
+            "storage_notes" to "Жазба тіркемелері",
+            "storage_voice" to "Дауыстық хабарламалар",
+            "storage_repack" to "Уақытша файлдар (видео)",
+            "storage_cache" to "Барлық кэш",
+            "storage_prefs" to "Параметрлер және хабарламалар",
+            "storage_datastore" to "Жазбалар (дерекқор)",
+            "storage_all" to "Қолданбаның барлық файлдары",
+            "storage_w_received" to "Чаттардағы барлық фото, видео және файлдар жойылады. Хабарламалар қалады, бірақ тіркемелер қолжетімсіз болады.",
+            "storage_w_notes" to "Жазбалардағы барлық суреттер жойылады. Жазбалар қалады, бірақ суреттер қолжетімсіз болады.",
+            "storage_w_voice" to "Барлық дауыстық хабарлама жазбалары жойылады.",
+            "storage_w_repack" to "Видеоны қайта буу уақытша файлдары жойылады. Бұл қауіпсіз.",
+            "storage_w_cache" to "Қолданбаның барлық кэші жойылады. Бұл қауіпсіз, бірақ кейбір деректер қайта жүктеледі.",
+            "storage_w_prefs" to "НАЗАР: БАРЛЫҚ параметрлер, чат хабарламалары және оятқыш деректері жойылады. Мұны қайтару мүмкін емес!",
+            "storage_w_datastore" to "НАЗАР: БАРЛЫҚ жазбалар жойылады. Мұны қайтару мүмкін емес!",
+            "storage_w_all" to "НАЗАР: Қолданбаның БАРЛЫҚ файлдары жойылады. Мұны қайтару мүмкін емес!",
+            "storage_autoclean" to "Мынадан ескі файлдарды автотазалау:",
+            "storage_autoclean_off" to "Өшірулі",
+            "storage_days" to "%d күн",
+            "storage_autoclean_setup" to "Автотазалауды реттеу",
+            "storage_clear_q" to "Тазалау: %s?",
+            "storage_autoclean_title" to "Автотазалау",
+            "storage_autoclean_desc" to "Мынадан ескі файлдарды автоматты жою:",
+            "storage_off" to "Өшірулі",
+            "storage_delete_all" to "БАРЛЫҒЫН ЖОЮ",
+            "widget_cd_channel" to "Кері санақ виджеті",
+            "widget_cd_channel_desc" to "Виджеттегі күн санын жаңарту",
+            "widget_cd_title" to "Кері санақ жүріп жатыр",
+            "widget_cd_text" to "Кері санақ виджеті белсенді",
+            "no_app_for_mime" to "%s үшін қолданба жоқ",
             "holiday_repeat_mode" to "Қайталау",
             "holiday_repeat_none" to "Қайталаусыз",
             "holiday_repeat_yearly" to "Жыл сайын",
@@ -2142,7 +2386,6 @@ object L {
             "calendar_place_hint" to "Қала немесе елді іздеу",
             "delete_event_q" to "«%s» жою керек пе?",
             "day_len_fmt" to "%d сағ %d мин",
-            "holiday_title_empty" to "Оқиға атауын енгізіңіз",
             "size_gb" to "%.2f ГБ",
             "alarm_tone_silent" to "Дыбыссыз",
             "autoconnect" to "Автоқосылу",
@@ -2214,7 +2457,7 @@ object L {
             "chat_download_video" to "Видеоны жүктеу",
             "chat_video_saved" to "Видео сақталды",
             "backup_update" to "Жаңа құрылғыларды іздеу аралығы",
-            "bk_connect_btn" to "Қосылу", "bk_chat_btn" to "Чат",
+            "bk_chat_btn" to "Чат",
             "skip" to "Өткізіп жіберу",
             "my_name_dialog_title" to "Сізді басқалар қалай көреді?",
             "my_name_dialog_text" to "Бұл атауды әңгімелесушілер құрылғылар тізімінде және чатта көреді. Оны кез келген уақытта параметрлерден өзгертуге болады.",
@@ -2489,6 +2732,38 @@ object L {
         ),
 
         "uz" to mapOf(
+            "storage_title" to "Xotira",
+            "storage_total" to "Jami band: %s",
+            "storage_received" to "Qabul qilingan fayllar (chatlar)",
+            "storage_notes" to "Eslatma ilovalari",
+            "storage_voice" to "Ovozli xabarlar",
+            "storage_repack" to "Vaqtinchalik fayllar (video)",
+            "storage_cache" to "Butun kesh",
+            "storage_prefs" to "Sozlamalar va xabarlar",
+            "storage_datastore" to "Eslatmalar (ma'lumotlar bazasi)",
+            "storage_all" to "Ilovaning barcha fayllari",
+            "storage_w_received" to "Chatlardagi barcha foto, video va fayllar o'chiriladi. Xabarlar qoladi, lekin ilovalar mavjud bo'lmaydi.",
+            "storage_w_notes" to "Eslatmalardagi barcha rasmlar o'chiriladi. Eslatmalar qoladi, lekin rasmlar mavjud bo'lmaydi.",
+            "storage_w_voice" to "Barcha ovozli xabar yozuvlari o'chiriladi.",
+            "storage_w_repack" to "Videoni qayta paketlash vaqtinchalik fayllari o'chiriladi. Bu xavfsiz.",
+            "storage_w_cache" to "Ilovaning butun keshi o'chiriladi. Bu xavfsiz, lekin ba'zi ma'lumotlar qayta yuklanadi.",
+            "storage_w_prefs" to "DIQQAT: BARCHA sozlamalar, chat xabarlari va budilnik ma'lumotlari o'chiriladi. Buni qaytarib bo'lmaydi!",
+            "storage_w_datastore" to "DIQQAT: BARCHA eslatmalar o'chiriladi. Buni qaytarib bo'lmaydi!",
+            "storage_w_all" to "DIQQAT: Ilovaning BARCHA fayllari o'chiriladi. Buni qaytarib bo'lmaydi!",
+            "storage_autoclean" to "Bundan eski fayllarni avto-tozalash:",
+            "storage_autoclean_off" to "O'chirilgan",
+            "storage_days" to "%d kun",
+            "storage_autoclean_setup" to "Avto-tozalashni sozlash",
+            "storage_clear_q" to "Tozalash: %s?",
+            "storage_autoclean_title" to "Avto-tozalash",
+            "storage_autoclean_desc" to "Bundan eski fayllarni avtomatik o'chirish:",
+            "storage_off" to "O'chirilgan",
+            "storage_delete_all" to "HAMMASINI O'CHIRISH",
+            "widget_cd_channel" to "Hisoblagich vidjeti",
+            "widget_cd_channel_desc" to "Vidjetdagi kunlar sonini yangilash",
+            "widget_cd_title" to "Hisob ketmoqda",
+            "widget_cd_text" to "Hisoblagich vidjeti faol",
+            "no_app_for_mime" to "%s uchun ilova yo'q",
             "holiday_repeat_mode" to "Takrorlash",
             "holiday_repeat_none" to "Takrorsiz",
             "holiday_repeat_yearly" to "Har yili",
@@ -2509,7 +2784,6 @@ object L {
             "calendar_place_hint" to "Shahar yoki mamlakat qidirish",
             "delete_event_q" to "«%s»ni o'chirish kerakmi?",
             "day_len_fmt" to "%d soat %d daqiqa",
-            "holiday_title_empty" to "Voqea nomini kiriting",
             "size_gb" to "%.2f GB",
             "alarm_tone_silent" to "Ovozsiz",
             "autoconnect" to "Avto ulanish",
@@ -2581,7 +2855,7 @@ object L {
             "chat_download_video" to "Videoni yuklab olish",
             "chat_video_saved" to "Video saqlandi",
             "backup_update" to "Yangi qurilmalarni qidirish oralig'i",
-            "bk_connect_btn" to "Ulanish", "bk_chat_btn" to "Chat",
+            "bk_chat_btn" to "Chat",
             "skip" to "O'tkazib yuborish",
             "my_name_dialog_title" to "Sizni boshqalar qanday ko'radi?",
             "my_name_dialog_text" to "Bu nomni suhbatdoshlar qurilmalar ro'yxatida va chatda ko'radi. Uni istalgan vaqtda sozlamalarda o'zgartirish mumkin.",
@@ -3574,8 +3848,11 @@ object AlarmSoundPlayer {
 
     fun stop() {
         volumeJob?.cancel(); volumeJob = null
-        try { mp?.apply { if (isPlaying) stop(); release() } } catch (_: Exception) {}
-        mp = null; playing = false
+        val m = mp
+        mp = null
+        playing = false
+        try { if (m?.isPlaying == true) m.stop() } catch (_: Exception) {}
+        try { m?.release() } catch (_: Exception) {}
     }
 }
 
@@ -3585,13 +3862,16 @@ object VoiceRecorder {
     @Volatile private var currentFile: File? = null
     @Volatile private var startTime = 0L
 
+    @Suppress("DEPRECATION")
     fun start(context: Context): Boolean {
         if (recorder != null) return false
+        var r: MediaRecorder? = null
+        var f: File? = null
         return try {
             val dir = File(context.getExternalFilesDir(null), "voice").apply { mkdirs() }
-            val f = File(dir, "voice_${System.currentTimeMillis()}.m4a")
-            val r = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context)
-            else @Suppress("DEPRECATION") MediaRecorder()
+            f = File(dir, "voice_${System.currentTimeMillis()}.m4a")
+            r = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context)
+            else MediaRecorder()
             r.setAudioSource(MediaRecorder.AudioSource.MIC)
             r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
@@ -3603,7 +3883,8 @@ object VoiceRecorder {
             true
         } catch (e: Exception) {
             Log.e("VoiceRecorder", "start: ${e.message}", e)
-            try { recorder?.release() } catch (_: Exception) {}
+            try { r?.release() } catch (_: Exception) {}
+            try { f?.delete() } catch (_: Exception) {}
             recorder = null; currentFile = null
             false
         }
@@ -3671,13 +3952,12 @@ object VoicePlayer {
     /** Запуск с указанной позиции. */
     fun startFrom(context: Context, msgId: String, path: String, startMs: Int) {
         stop()
+        val m = try { MediaPlayer() } catch (_: Exception) { return }
         try {
-            val m = MediaPlayer().apply {
-                setAudioAttributes(AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-                setDataSource(path); prepare()
-            }
+            m.setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            m.setDataSource(path); m.prepare()
             val d = m.duration
             val start = if (d > 0) startMs.coerceIn(0, d) else 0
             if (start > 0) m.seekTo(start)
@@ -3707,7 +3987,12 @@ object VoicePlayer {
                     delay(80)
                 }
             }
-        } catch (e: Exception) { Log.e("VoicePlayer", "startFrom: ${e.message}", e) }
+        } catch (e: Exception) {
+            Log.e("VoicePlayer", "startFrom: ${e.message}", e)
+            try { m.release() } catch (_: Exception) {}
+            mp = null; currentId = null
+            _playingId.value = null; _progress.value = 0f
+        }
     }
 
     fun stop() {
@@ -3740,26 +4025,50 @@ fun formatDuration(ms: Long): String {
     return "%d:%02d".format(total / 60, total % 60)
 }
 
-// ==================== TimerSoundPlayer ====================
 object TimerSoundPlayer {
     @Volatile private var mp: MediaPlayer? = null
     @Volatile private var playing = false
     val isPlaying: Boolean get() = playing
+
     fun start(context: Context, toneUri: String? = null) {
         if (playing) return
-        try {
-            val uri = if (!toneUri.isNullOrEmpty()) Uri.parse(toneUri)
-            else RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-            mp = MediaPlayer().apply {
-                setAudioAttributes(AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ALARM)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
-                setDataSource(context.applicationContext, uri); isLooping = true; prepare(); start() }
-            playing = true
-        } catch (e: Exception) { Log.e("TimerSoundPlayer", "start: ${e.message}", e) } }
-    fun stop() { try { mp?.apply { if (isPlaying) stop(); release() } } catch (_: Exception) {}; mp = null; playing = false }
-}
 
+        val candidates = mutableListOf<Uri>()
+        if (!toneUri.isNullOrEmpty()) candidates.add(Uri.parse(toneUri))
+        RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)?.let { candidates.add(it) }
+        RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)?.let { candidates.add(it) }
+        RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)?.let { candidates.add(it) }
+
+        for (uri in candidates) {
+            val player = try { MediaPlayer() } catch (_: Exception) { continue }
+            try {
+                player.apply {
+                    setAudioAttributes(AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
+                    setDataSource(context.applicationContext, uri)
+                    isLooping = true
+                    prepare(); start()
+                }
+                mp = player
+                playing = true
+                return
+            } catch (e: Exception) {
+                Log.e("TimerSoundPlayer", "start failed for $uri: ${e.message}")
+                try { player.release() } catch (_: Exception) {}
+            }
+        }
+        Log.e("TimerSoundPlayer", "no playable tone found")
+    }
+
+    fun stop() {
+        val m = mp
+        mp = null
+        playing = false
+        try { if (m?.isPlaying == true) m.stop() } catch (_: Exception) {}
+        try { m?.release() } catch (_: Exception) {}
+    }
+}
 object BackupServiceHolder {
     private const val TAG = "BackupServiceHolder"
     private const val RESEND_DEBOUNCE_MS = 800L
@@ -4084,6 +4393,7 @@ object BackupServiceHolder {
     }
 
 
+    @Synchronized
     fun shutdown() {
         initialized = false
         mgr?.cleanup()
@@ -4545,15 +4855,16 @@ object BackupServiceHolder {
     fun deleteUser(context: Context, chatId: String) {
         val chat = _chats.value.find { it.id == chatId } ?: return
         val target = uuidOf(chat.contactId)
+        val cid = contactByAnyKey(chat.contactId)?.id
         scope.launch { try { mgr?.sendMessage("DU", target) } catch (_: Exception) {} }
         ChatStorage.deleteMessages(context, chatId)
         _messagesMap.update { it - chatId }
         _chats.update { list -> list.filter { it.id != chatId } }
         if (activeChatId == chatId) activeChatId = null
         ChatStorage.saveLastChat(context, "")
-        _contacts.update { list -> val cid = contactByAnyKey(chat.contactId)?.id; list.filter { it.id != cid } }
-        if (_pendingReconnectAddress.value == contactByAnyKey(chat.contactId)?.id) { _pendingReconnectAddress.value = null; _pendingReconnectName.value = null }
-        if (ChatStorage.loadLastDevice(context) == contactByAnyKey(chat.contactId)?.id) {
+        _contacts.update { list -> list.filter { it.id != cid } }
+        if (_pendingReconnectAddress.value == cid) { _pendingReconnectAddress.value = null; _pendingReconnectName.value = null }
+        if (ChatStorage.loadLastDevice(context) == cid) {
             ChatStorage.saveLastDevice(context, "")
             ChatStorage.saveLastDeviceName(context, "")
         }
@@ -4952,16 +5263,17 @@ object BackupServiceHolder {
             }
             "DU" -> {
                 val chat = chatByPeerKey(pk) ?: return
+                val cid = contactByAnyKey(chat.contactId)?.id
                 ChatStorage.deleteMessages(context, chat.id)
                 _messagesMap.update { it - chat.id }
                 _chats.update { list -> list.filter { it.id != chat.id } }
                 if (activeChatId == chat.id) activeChatId = null
-                _contacts.update { list -> val cid = contactByAnyKey(chat.contactId)?.id; list.filter { it.id != cid } }
-                if (_pendingReconnectAddress.value == chat.contactId) {
+                _contacts.update { list -> list.filter { it.id != cid } }
+                if (_pendingReconnectAddress.value == cid) {
                     _pendingReconnectAddress.value = null
                     _pendingReconnectName.value = null
                 }
-                if (ChatStorage.loadLastDevice(context) == contactByAnyKey(chat.contactId)?.id) {
+                if (ChatStorage.loadLastDevice(context) == cid) {
                     ChatStorage.saveLastDevice(context, "")
                     ChatStorage.saveLastDeviceName(context, "")
                 }
@@ -5445,9 +5757,10 @@ object BackupServiceHolder {
     private fun saveIncomingFile(context: Context, entry: IncomingFile) {
         try {
             val existingMsg = _messagesMap.value[entry.chatId]?.find { it.id == entry.msgId }
-            val chat = _chats.value.find { it.id == entry.chatId }
-                ?: _chats.value.maxByOrNull { it.lastMessageTime }
-                ?: return
+            val chat = _chats.value.find { it.id == entry.chatId } ?: run {
+                Log.w(TAG, "saveIncomingFile: chat ${entry.chatId} gone, dropping ${entry.msgId}")
+                return
+            }
             val target = uuidOf(chat.contactId)
 
             if (existingMsg != null && !existingMsg.filePath.isNullOrBlank()
@@ -5650,17 +5963,23 @@ class BackupCommunicationService : Service() {
         val ctx = this@BackupCommunicationService
         while (true) {
             delay(30_000L)
-            // Продлеваем wakelock, чтобы CPU не заснул.
-            try { wakeLock?.acquire(10 * 60 * 1000L) } catch (_: Exception) {}
 
             var shouldPause = false
             if (AppSettings.isBackupScreenOnOnly(ctx)) {
                 val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
-                if (!pm.isInteractive) shouldPause = true }
-            if (shouldPause) { BackupServiceHolder.pauseBackground(); continue }
-            else BackupServiceHolder.resumeBackground()
+                if (!pm.isInteractive) shouldPause = true
+            }
 
-        } }
+            if (shouldPause) {
+                try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
+                BackupServiceHolder.pauseBackground()
+                continue
+            }
+
+            try { wakeLock?.acquire(10 * 60 * 1000L) } catch (_: Exception) {}
+            BackupServiceHolder.resumeBackground()
+        }
+    }
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -5880,25 +6199,24 @@ fun CalendarScreen() {
                     Text(placeName, fontSize = 13.sp, modifier = Modifier.weight(1f))
                     TextButton(onClick = { placeOpen = true }) { Text(L.t("calendar_change_place")) }
                 }
-                if (sun.polarDay) Text(L.t("polar_day"), fontSize = 14.sp)
-                else if (sun.polarNight) Text(L.t("polar_night"), fontSize = 14.sp)
-                else {
-                    Text("${L.t("sunrise")} ${Astronomy.fmtMin(sun.riseMin)} · ${L.t("sunset")} ${Astronomy.fmtMin(sun.setMin)}", fontSize = 14.sp)
-                    Text("${L.t("day_length")}: ${Astronomy.fmtLen(sun.dayLengthMin)}", fontSize = 13.sp, color = Color.Gray)
-                }
                 val moonT = Astronomy.moonTimes(placeLat, placeLon, sc)
+
+                if (sun.polarDay) Text("☀️ ${L.t("polar_day")}", fontSize = 13.sp, color = Color.Gray)
+                else if (sun.polarNight) Text("☀️ ${L.t("polar_night")}", fontSize = 13.sp, color = Color.Gray)
+                else Text("☀️ ${Astronomy.fmtMin(sun.riseMin)} - ${Astronomy.fmtMin(sun.setMin)}",
+                    fontSize = 13.sp, color = Color.Gray)
+
+                Text("${L.t("day_length")}: ${Astronomy.fmtLen(sun.dayLengthMin)}",
+                    fontSize = 13.sp, color = Color.Gray)
+
                 if (moonT.riseMin != null || moonT.setMin != null) {
-                    Text("${L.t("moonrise")} ${Astronomy.fmtMin(moonT.riseMin)} · ${L.t("moonset")} ${Astronomy.fmtMin(moonT.setMin)}",
+                    Text("🌙 ${Astronomy.fmtMin(moonT.riseMin)} - ${Astronomy.fmtMin(moonT.setMin)}",
                         fontSize = 13.sp, color = Color.Gray)
                 }
-                if (Astronomy.isDarkNight(moon)) {
-                    Text("🌑 ${L.t("dark_night")}", fontSize = 12.sp, color = Color.Gray)
-                } else if (Astronomy.isBrightNight(moon)) {
-                    Text("🌕 ${L.t("bright_night")}", fontSize = 12.sp, color = Color.Gray)
-                }
+
                 if (sun.civilDawn != null && sun.civilDusk != null) {
-                    Text("${L.t("civil_twilight")}: ${Astronomy.fmtMin(sun.civilDawn)} – ${Astronomy.fmtMin(sun.civilDusk)}",
-                        fontSize = 12.sp, color = Color.Gray)
+                    Text("${L.t("civil_twilight")}: ${Astronomy.fmtMin(sun.civilDawn)} - ${Astronomy.fmtMin(sun.civilDusk)}",
+                        fontSize = 13.sp, color = Color.Gray)
                 }
 
                 Spacer(Modifier.height(12.dp))
@@ -6721,6 +7039,7 @@ class MainActivity : ComponentActivity() {
         }
         intent?.getBooleanExtra(EXTRA_OPEN_TIMER, false)?.let { if (it) pendingTimerFlow.value = true }
         intent?.getBooleanExtra(EXTRA_OPEN_COUNTDOWN, false)?.let { if (it) pendingCountdownFlow.value = true }
+        if (intent?.getBooleanExtra(EXTRA_OPEN_CALENDAR, false) == true) pendingCalendarFlow.value = true
         requestRuntimePermissions()
         requestIgnoreBatteryOptimizationsIfNeeded()
         requestExactAlarmPermissionIfNeeded()
@@ -7529,6 +7848,14 @@ fun UniversalApp() {
         }
     }
     LaunchedEffect(pendingTimer) { if (pendingTimer) tabIndex = 3 }
+    val pendingCalendar by MainActivity.pendingCalendarFlow.collectAsState()
+    LaunchedEffect(pendingCalendar) {
+        if (pendingCalendar) {
+            val idx = tabs.indexOf(L.t("calendar"))
+            if (idx >= 0) tabIndex = idx
+            MainActivity.pendingCalendarFlow.value = false
+        }
+    }
     val showLegal by LegalState.shouldShow.collectAsState()
 
     if (!unlocked) { PinLockScreen(onUnlock = { unlocked = true }); return }
@@ -9392,25 +9719,25 @@ private fun StorageSection(context: Context) {
     }
 
     val labels = mapOf(
-        "received" to "Полученные файлы (чаты)",
-        "notes_attachments" to "Вложения заметок",
-        "voice" to "Голосовые сообщения",
-        "repack_cache" to "Временные файлы (видео)",
-        "all_cache" to "Весь кэш",
-        "shared_prefs" to "Настройки и сообщения",
-        "datastore" to "Заметки (база данных)",
-        "all_files" to "Все файлы приложения"
+        "received" to L.t("storage_received"),
+        "notes_attachments" to L.t("storage_notes"),
+        "voice" to L.t("storage_voice"),
+        "repack_cache" to L.t("storage_repack"),
+        "all_cache" to L.t("storage_cache"),
+        "shared_prefs" to L.t("storage_prefs"),
+        "datastore" to L.t("storage_datastore"),
+        "all_files" to L.t("storage_all")
     )
 
     val clearWarnings = mapOf(
-        "received" to "Все фото, видео и файлы из чатов будут удалены. Сами сообщения останутся, но вложения станут недоступны.",
-        "notes_attachments" to "Все картинки из заметок будут удалены. Сами заметки останутся, но изображения станут недоступны.",
-        "voice" to "Все записи голосовых сообщений будут удалены.",
-        "repack_cache" to "Будут удалены временные файлы перепаковки видео. Это безопасно.",
-        "all_cache" to "Будет удалён весь кэш приложения. Это безопасно, но некоторые данные загрузятся заново.",
-        "shared_prefs" to "ВНИМАНИЕ: будут удалены ВСЕ настройки, сообщения чатов и данные будильников. Это нельзя отменить!",
-        "datastore" to "ВНИМАНИЕ: будут удалены ВСЕ заметки. Это нельзя отменить!",
-        "all_files" to "ВНИМАНИЕ: будут удалены ВСЕ файлы приложения. Это нельзя отменить!"
+        "received" to L.t("storage_w_received"),
+        "notes_attachments" to L.t("storage_w_notes"),
+        "voice" to L.t("storage_w_voice"),
+        "repack_cache" to L.t("storage_w_repack"),
+        "all_cache" to L.t("storage_w_cache"),
+        "shared_prefs" to L.t("storage_w_prefs"),
+        "datastore" to L.t("storage_w_datastore"),
+        "all_files" to L.t("storage_w_all")
     )
 
     LaunchedEffect(Unit) {
@@ -9427,8 +9754,8 @@ private fun StorageSection(context: Context) {
         }
     }
 
-    SettingsSection("Хранилище") {
-        Text("Всего занято: ${AppSettings.formatSize(totalSize)}",
+    SettingsSection(L.t("storage_title")) {
+        Text(L.f("storage_total", AppSettings.formatSize(totalSize)),
             fontSize = 16.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(12.dp))
 
@@ -9446,12 +9773,12 @@ private fun StorageSection(context: Context) {
         HorizontalDivider()
         Spacer(Modifier.height(12.dp))
 
-        Text("Автоочистка файлов старше:", fontSize = 14.sp)
+        Text(L.t("storage_autoclean"), fontSize = 14.sp)
         Spacer(Modifier.height(6.dp))
         Text(
             when (autoCleanDays) {
-                0 -> "Выключена"
-                else -> "$autoCleanDays дней"
+                0 -> L.t("storage_autoclean_off")
+                else -> L.f("storage_days", autoCleanDays)
             },
             fontSize = 13.sp, color = Color.Gray
         )
@@ -9459,7 +9786,7 @@ private fun StorageSection(context: Context) {
         Button(
             onClick = { showAutoCleanDialog = true },
             modifier = Modifier.fillMaxWidth()
-        ) { Text("Настроить автоочистку") }
+        ) { Text(L.t("storage_autoclean_setup")) }
     }
 
     // Диалог подтверждения очистки
@@ -9467,7 +9794,7 @@ private fun StorageSection(context: Context) {
     if (dialogKey != null) {
         val isDangerous = dialogKey in listOf("shared_prefs", "datastore", "all_files")
         ConfirmClearDialog(
-            title = "Очистить: ${labels[dialogKey]}?",
+            title = L.f("storage_clear_q", labels[dialogKey] ?: ""),
             text = clearWarnings[dialogKey] ?: "",
             isDangerous = isDangerous,
             onConfirm = {
@@ -9497,10 +9824,10 @@ private fun StorageSection(context: Context) {
         val options = listOf(0, 7, 14, 30, 60, 90)
         AlertDialog(
             onDismissRequest = { showAutoCleanDialog = false },
-            title = { Text("Автоочистка") },
+            title = { Text(L.t("storage_autoclean_title")) },
             text = {
                 Column {
-                    Text("Автоматически удалять файлы старше:")
+                    Text(L.t("storage_autoclean_desc"))
                     Spacer(Modifier.height(12.dp))
                     options.forEach { days ->
                         Row(
@@ -9520,13 +9847,13 @@ private fun StorageSection(context: Context) {
                                 }
                             )
                             Spacer(Modifier.width(8.dp))
-                            Text(if (days == 0) "Выключено" else "$days дней")
+                            Text(if (days == 0) L.t("storage_off") else L.f("storage_days", days))
                         }
                     }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showAutoCleanDialog = false }) { Text("Закрыть") }
+                TextButton(onClick = { showAutoCleanDialog = false }) { Text(L.t("close")) }
             }
         )
     }
@@ -9543,7 +9870,7 @@ private fun StorageRow(title: String, size: Long, onClear: () -> Unit) {
             Text(AppSettings.formatSize(size), fontSize = 12.sp, color = Color.Gray)
         }
         TextButton(onClick = onClear, enabled = size > 0) {
-            Text("Очистить", color = if (size > 0) MaterialTheme.colorScheme.error else Color.Gray)
+            Text(L.t("clear"), color = if (size > 0) MaterialTheme.colorScheme.error else Color.Gray)
         }
     }
 }
@@ -9556,11 +9883,11 @@ private fun ConfirmClearDialog(title: String, text: String, isDangerous: Boolean
         text = { Text(text) },
         confirmButton = {
             TextButton(onClick = onConfirm) {
-                Text(if (isDangerous) "УДАЛИТЬ ВСЁ" else "Очистить", color = MaterialTheme.colorScheme.error)
+                Text(if (isDangerous) L.t("storage_delete_all") else L.t("clear"), color = MaterialTheme.colorScheme.error)
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Отмена") }
+            TextButton(onClick = onDismiss) { Text(L.t("cancel")) }
         }
     )
 }
@@ -9571,6 +9898,7 @@ private fun ConfirmClearDialog(title: String, text: String, isDangerous: Boolean
 fun SettingsScreen() {
     val context = LocalContext.current
     val activity = context as? Activity
+    val exportScope = rememberCoroutineScope()
     val themeMode by ThemeState.theme.collectAsState()
     val lang by L.langFlow.collectAsState()
     var alarmVibrate by remember { mutableStateOf(AppSettings.isAlarmVibrate(context)) }
@@ -9620,12 +9948,13 @@ fun SettingsScreen() {
         ActivityResultContracts.CreateDocument("text/plain")
     ) { uri ->
         if (uri != null) {
-            val tmp = java.io.File(context.cacheDir, "universal_export.txt")
-            if (DataExporter.writeToFile(context, tmp)) {
-                try {
-                    context.contentResolver.openOutputStream(uri)?.use { os -> tmp.inputStream().use { it.copyTo(os) } }
-                    Toast.makeText(context, L.t("export_done"), Toast.LENGTH_SHORT).show()
-                } catch (_: Exception) { Toast.makeText(context, L.t("error"), Toast.LENGTH_SHORT).show() }
+            exportScope.launch {
+                val ok = DataExporter.writeToUri(context, uri)
+                Toast.makeText(
+                    context,
+                    if (ok) L.t("export_done") else L.t("error"),
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
     }
@@ -10441,10 +10770,19 @@ class AlarmReceiver : BroadcastReceiver() {
             val sn = intent.getIntExtra("SNOOZE_MINUTES", 5)
             val dw = intent.getIntExtra("DAYS_OF_WEEK", 0)
             val tone = intent.getStringExtra("ALARM_TONE")
-            // Сразу ставим следующее срабатывание, не дожидаясь «Выключить»
             if (dw != 0) {
-                val next = AlarmAlertActivity.calculateNextAlarmTime(hh, mm, dw, true)
-                AlarmAlertActivity.scheduleAlarmInternal(context, id, next.first, next.second, desc, tone, dw, sn)
+                val p = context.getSharedPreferences("alarms", Context.MODE_PRIVATE)
+                val ids = p.getString("alarm_ids", "").orEmpty().split(",")
+                if (ids.contains(id) && p.getBoolean("${id}_enabled", true)) {
+                    val oh = p.getInt("${id}_hour", hh)
+                    val om = p.getInt("${id}_minute", mm)
+                    val od = p.getString("${id}_desc", desc) ?: desc
+                    val ot = p.getString("${id}_tone", tone)
+                    val os = p.getInt("${id}_snooze", sn)
+                    val odw = p.getInt("${id}_days", dw)
+                    val next = AlarmAlertActivity.calculateNextAlarmTime(oh, om, odw, true)
+                    AlarmAlertActivity.scheduleAlarmInternal(context, id, next.first, next.second, od, ot, odw, os)
+                }
             }
             val vibrateOn = AppSettings.isAlarmVibrate(context)
             val channelId = if (vibrateOn) "alarm_channel_vib" else "alarm_channel_silent"
@@ -10935,16 +11273,11 @@ class WiFiDirectManager(private val context: Context) {
             .getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
 
         if (wifiManager != null && !wifiManager.isWifiEnabled) {
-            Log.d("WiFiDirect", "ensureWifiAndDiscovery: Wi-Fi disabled")
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                 @Suppress("DEPRECATION")
                 wifiManager.isWifiEnabled = true
             } else {
-                // На Android 10+ сеттер игнорируется. Открываем настройки Wi-Fi.
-                try {
-                    context.startActivity(Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                } catch (_: Exception) {}
+                Log.d("WiFiDirect", "ensureWifiAndDiscovery: Wi-Fi disabled, user must enable manually")
             }
         }
         if (wifiManager != null && !wifiManager.isWifiEnabled) {
@@ -10987,7 +11320,10 @@ class WiFiDirectManager(private val context: Context) {
         _activeTargetMac.value = mac
 
         if (!_isP2pEnabled.value || !hasPermissions() || manager == null) {
-            updateStatus(L.t("wifi_status_unavailable")); _gaveUp.value = true; return
+            updateStatus(L.t("wifi_status_unavailable"))
+            _activeTargetMac.value = null
+            _gaveUp.value = true
+            return
         }
 
         userDisconnect = false
@@ -11037,6 +11373,7 @@ class WiFiDirectManager(private val context: Context) {
                 connectTimeout = Runnable {
                     if (!socketsReady.value && setupScheduledFor.isEmpty() && !userDisconnect && !_isConnected.value) {
                         updateStatus(L.t("wifi_status_group_timeout"))
+                        _activeTargetMac.value = null
                         _gaveUp.value = true
                     }
                 }
@@ -11054,6 +11391,7 @@ class WiFiDirectManager(private val context: Context) {
                     }, delayMs)
                 } else {
                     updateStatus(L.f("wifi_status_invite_error", reason))
+                    _activeTargetMac.value = null
                     _gaveUp.value = true
                 }
             }
@@ -12157,7 +12495,9 @@ private fun formatSize(bytes: Long): String {
     if (bytes < 1024) return L.f("size_b", bytes)
     val k = bytes / 1024.0
     if (k < 1024) return L.f("size_kb", k)
-    return L.f("size_mb", k / 1024.0)
+    val m = k / 1024.0
+    if (m < 1024) return L.f("size_mb", m)
+    return L.f("size_gb", m / 1024.0)
 }
 
 private fun saveVideoToGallery(
@@ -14357,9 +14697,9 @@ class CountdownWidgetService : Service() {
             if (nm.getNotificationChannel(CHANNEL_ID) == null) {
                 nm.createNotificationChannel(
                     NotificationChannel(CHANNEL_ID,
-                        "Виджет отсчёта", NotificationManager.IMPORTANCE_MIN).apply {
+                        L.t("widget_cd_channel"), NotificationManager.IMPORTANCE_MIN).apply {
                         setShowBadge(false)
-                        description = "Обновление числа дней в виджете"
+                        description = L.t("widget_cd_channel_desc")
                         setSound(null, null)
                         enableVibration(false)
                     })
@@ -14375,8 +14715,8 @@ class CountdownWidgetService : Service() {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Идёт отсчёт")
-            .setContentText("Виджет отсчёта активен")
+            .setContentTitle(L.t("widget_cd_title"))
+            .setContentText(L.t("widget_cd_text"))
             .setSmallIcon(android.R.drawable.ic_menu_today)
             .setContentIntent(pi)
             .setOngoing(true)
