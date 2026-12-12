@@ -182,61 +182,153 @@ data class Message(val id: String, val chatId: String, val senderId: String, val
                    var isReadReported: Boolean = false,
                    val durationMs: Long = 0L)
 
-object DataExporter {
-    suspend fun buildExportText(context: Context): String {
-        val sb = StringBuilder()
-        sb.appendLine("=== UNIVERSAL EXPORT ===")
-        sb.appendLine("date=${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US).format(java.util.Date())}")
+object Profile {
+    @Volatile var decoy: Boolean = false
 
-        sb.appendLine("\n=== EVENTS ===")
-        context.getSharedPreferences("holidays_store", Context.MODE_PRIVATE)
-            .getString("list", "")?.let { sb.appendLine(it) }
+    fun prefs(base: String): String = if (decoy) "${base}_d" else base
 
-        sb.appendLine("\n=== ALARMS ===")
-        context.getSharedPreferences("alarms", Context.MODE_PRIVATE).all.forEach { (k, v) ->
-            sb.appendLine("$k=$v")
-        }
+    fun enterDecoy(context: Context) {
+        cancelMainSchedules(context)
+        decoy = true
+        try { BackupCommunicationService.stop(context) } catch (_: Exception) {}
+        try { BackupServiceHolder.shutdown() } catch (_: Exception) {}
+        try { NotificationManagerCompat.from(context).cancelAll() } catch (_: Exception) {}
+    }
 
-        sb.appendLine("\n=== SETTINGS ===")
-        context.getSharedPreferences("app_settings", Context.MODE_PRIVATE).all.forEach { (k, v) ->
-            sb.appendLine("$k=$v")
-        }
+    fun enterMain(context: Context) {
+        decoy = false
+        restoreMainSchedules(context)
+    }
 
-        sb.appendLine("\n=== CHATS ===")
-        context.getSharedPreferences("backup_chat_storage", Context.MODE_PRIVATE).all.forEach { (k, v) ->
-            sb.appendLine("$k=$v")
-        }
-
-        sb.appendLine("\n=== NOTES ===")
+    private fun cancelMainSchedules(context: Context) {
+        val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         try {
-            val notes = context.dataStore.data.first()[stringPreferencesKey("notes_list")] ?: ""
-            sb.appendLine(notes)
-        } catch (e: Exception) {
-            sb.appendLine("error=${e.message}")
-        }
+            val ap = context.getSharedPreferences("alarms", Context.MODE_PRIVATE)
+            ap.getString("alarm_ids", "").orEmpty().split(",").filter { it.isNotBlank() }.forEach {
+                AlarmAlertActivity.cancelAlarm(context, it)
+            }
+            val hp = context.getSharedPreferences("holidays_store", Context.MODE_PRIVATE)
+            hp.getStringSet("scheduled_codes", emptySet())?.forEach { s ->
+                val rc = s.toIntOrNull() ?: return@forEach
+                val pi = PendingIntent.getBroadcast(
+                    context, rc,
+                    Intent(context, HolidayReminderReceiver::class.java).apply { action = "HOLIDAY_REMIND" },
+                    PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+                )
+                if (pi != null) am.cancel(pi)
+            }
+        } catch (_: Exception) {}
+    }
 
+    private fun restoreMainSchedules(context: Context) {
+        try {
+            val ap = context.getSharedPreferences("alarms", Context.MODE_PRIVATE)
+            ap.getString("alarm_ids", "").orEmpty().split(",").filter { it.isNotBlank() }.forEach { id ->
+                if (ap.getBoolean("${id}_enabled", true)) {
+                    AlarmAlertActivity.scheduleAlarmInternal(
+                        context, id,
+                        ap.getInt("${id}_hour", 0), ap.getInt("${id}_minute", 0),
+                        ap.getString("${id}_desc", "") ?: "", ap.getString("${id}_tone", null),
+                        ap.getInt("${id}_days", 0), ap.getInt("${id}_snooze", 5)
+                    )
+                }
+            }
+            HolidayNotifier.rescheduleAll(context)
+        } catch (_: Exception) {}
+    }
+}
+
+
+object DataBackup {
+    private const val MAGIC = "UNIVERSAL_CHP_BACKUP"
+    private const val SEP = "\u0001"
+    private val FILES = listOf("app_settings", "alarms", "holidays_store", "backup_chat_storage", "notif_ch_prefs")
+
+    private fun enc(s: String) = Base64.encodeToString(s.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+    private fun dec(s: String) = String(Base64.decode(s, Base64.NO_WRAP), Charsets.UTF_8)
+
+    suspend fun build(context: Context): String {
+        val sb = StringBuilder()
+        sb.append(MAGIC).append('\n')
+        sb.append("version${SEP}2\n")
+        sb.append("created$SEP${System.currentTimeMillis()}\n")
+        for (name in FILES) {
+            sb.append("PREFS$SEP$name\n")
+            context.getSharedPreferences(name, Context.MODE_PRIVATE).all.forEach { (k, v) ->
+                val (t, s) = when (v) {
+                    is Boolean -> "B" to v.toString()
+                    is Int -> "I" to v.toString()
+                    is Long -> "L" to v.toString()
+                    is Float -> "F" to v.toString()
+                    is String -> "S" to enc(v)
+                    is Set<*> -> "SS" to enc(v.filterIsInstance<String>().joinToString(SEP))
+                    else -> return@forEach
+                }
+                sb.append(enc(k)).append(SEP).append(t).append(SEP).append(s).append('\n')
+            }
+        }
+        sb.append("NOTES\n")
+        val notes = context.dataStore.data.first()[stringPreferencesKey("notes_list")] ?: ""
+        sb.append(enc(notes)).append('\n')
+        sb.append("END\n")
         return sb.toString()
     }
 
-    suspend fun writeToUri(context: Context, uri: Uri): Boolean {
-        return try {
-            val text = buildExportText(context)
-            context.contentResolver.openOutputStream(uri)?.use { os ->
-                os.write(text.toByteArray(Charsets.UTF_8))
-                true
-            } ?: false
-        } catch (_: Exception) {
-            false
+    suspend fun restore(context: Context, text: String): Boolean {
+        val lines = text.lines()
+        if (lines.firstOrNull()?.trim() != MAGIC) return false
+        var editor: SharedPreferences.Editor? = null
+        var inNotes = false
+        val notes = StringBuilder()
+        for (line in lines.drop(1)) {
+            if (line.isBlank()) continue
+            if (line == "END") break
+            val p = line.split(SEP)
+            when {
+                p[0] == "PREFS" && p.size >= 2 -> {
+                    editor?.apply()
+                    editor = context.getSharedPreferences(p[1], Context.MODE_PRIVATE).edit().clear()
+                    inNotes = false
+                }
+                line == "NOTES" -> { editor?.apply(); editor = null; inNotes = true }
+                inNotes -> notes.append(dec(line))
+                p.size >= 3 && editor != null -> {
+                    val k = dec(p[0])
+                    when (p[1]) {
+                        "B" -> editor.putBoolean(k, p[2].toBoolean())
+                        "I" -> editor.putInt(k, p[2].toIntOrNull() ?: 0)
+                        "L" -> editor.putLong(k, p[2].toLongOrNull() ?: 0L)
+                        "F" -> editor.putFloat(k, p[2].toFloatOrNull() ?: 0f)
+                        "S" -> editor.putString(k, dec(p[2]))
+                        "SS" -> editor.putStringSet(k, dec(p[2]).split(SEP).filter { it.isNotEmpty() }.toSet())
+                    }
+                }
+            }
         }
+        editor?.apply()
+        context.dataStore.edit { it[stringPreferencesKey("notes_list")] = notes.toString() }
+        return true
     }
 
-    suspend fun writeToFile(context: Context, dest: File): Boolean = try {
-        dest.writeText(buildExportText(context))
-        true
-    } catch (_: Exception) {
-        false
-    }
+    fun saveToDownloads(context: Context): Boolean = try {
+        val name = "universal_backup_${System.currentTimeMillis()}.txt"
+        val data = kotlinx.coroutines.runBlocking { build(context) }.toByteArray(Charsets.UTF_8)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val v = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            }
+            val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)
+            uri != null && context.contentResolver.openOutputStream(uri)?.use { it.write(data) } != null
+        } else {
+            @Suppress("DEPRECATION")
+            val f = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), name)
+            f.writeBytes(data); true
+        }
+    } catch (e: Exception) { Log.e("DataBackup", "downloads", e); false }
 }
+
 data class Holiday(
     val id: String,
     val title: String,
@@ -741,6 +833,21 @@ object L {
     private val T: Map<String, Map<String, String>> = mapOf(
 
         "ru" to mapOf(
+            "sec_duress" to "Код принуждения",
+            "sec_duress_info" to "При вводе этого кода вместо PIN открывается пустой второй профиль. Настоящие данные скрыты, но не удалены.",
+            "duress_new" to "Код принуждения (4–8 цифр)",
+            "duress_same_as_main" to "Не должен совпадать с основным PIN",
+            "duress_saved" to "Код принуждения сохранён",
+            "backup_ver_title" to "Версии приложения",
+            "backup_ver_text" to "Связь работает надёжно только если на обоих телефонах одинаковая версия приложения. При разных версиях обмен сообщениями и файлами может работать некорректно или не работать совсем.",
+            "backup_ver_ok" to "Ознакомлен",
+            "backup_ver_banner" to "Версии приложения на обоих телефонах должны совпадать",
+            "settings_import" to "Импорт данных",
+            "settings_import_info" to "ВНИМАНИЕ: импорт заменяет текущие настройки, будильники, события, чаты и заметки. Сначала сделайте экспорт.",
+            "import_done_restart" to "Импорт завершён. Перезапустите приложение.",
+            "export_failed" to "Экспорт не удался: %s",
+            "import_failed" to "Импорт не удался: %s",
+            "export_saved_downloads" to "Файл сохранён в Downloads",
             "storage_title" to "Хранилище",
             "storage_total" to "Всего занято: %s",
             "storage_received" to "Полученные файлы (чаты)",
@@ -832,8 +939,6 @@ object L {
             "calendar" to "Календарь",
             "calendar_place" to "Место: %s",
             "calendar_change_place" to "Изменить",
-            "calendar_no_holidays" to "Нет событий",
-            "calendar_add_holiday" to "Добавить",
             "holiday_title" to "Название события",
             "holiday_repeat" to "Повторять ежегодно",
             "holiday_year" to "Год",
@@ -1140,6 +1245,21 @@ object L {
         ),
 
         "en" to mapOf(
+            "sec_duress" to "Duress code",
+            "sec_duress_info" to "Entering this code instead of the PIN opens an empty second profile. Real data is hidden, not deleted.",
+            "duress_new" to "Duress code (4–8 digits)",
+            "duress_same_as_main" to "Must differ from the main PIN",
+            "duress_saved" to "Duress code saved",
+            "backup_ver_title" to "App versions",
+            "backup_ver_text" to "The link works reliably only if both phones run the same app version. With different versions, messaging and file transfer may misbehave or fail completely.",
+            "backup_ver_ok" to "Understood",
+            "backup_ver_banner" to "App versions must match on both phones",
+            "settings_import" to "Import data",
+            "settings_import_info" to "WARNING: import replaces current settings, alarms, events, chats and notes. Export first.",
+            "import_done_restart" to "Import finished. Restart the app.",
+            "export_failed" to "Export failed: %s",
+            "import_failed" to "Import failed: %s",
+            "export_saved_downloads" to "File saved to Downloads",
             "storage_title" to "Storage",
             "storage_total" to "Total used: %s",
             "storage_received" to "Received files (chats)",
@@ -1262,7 +1382,6 @@ object L {
             "chat_select_all" to "Select all",
             "chat_download_video" to "Download video",
             "chat_video_saved" to "Video saved",
-            "backup_update" to "New device discovery interval",
             "bk_chat_btn" to "Chat",
             "skip" to "Skip",
             "my_name_dialog_title" to "How will others see you?",
@@ -1538,6 +1657,21 @@ object L {
         ),
 
         "be" to mapOf(
+            "sec_duress" to "Код прымусу",
+            "sec_duress_info" to "Пры ўводзе гэтага кода замест PIN адкрываецца пусты другі профіль. Сапраўдныя даныя схаваны, але не выдалены.",
+            "duress_new" to "Код прымусу (4–8 лічбаў)",
+            "duress_same_as_main" to "Не павінен супадаць з асноўным PIN",
+            "duress_saved" to "Код прымусу захаваны",
+            "backup_ver_title" to "Версіі праграмы",
+            "backup_ver_text" to "Сувязь працуе надзейна толькі калі на абодвух тэлефонах аднолькавая версія праграмы. Пры розных версіях абмен паведамленнямі і файламі можа працаваць некарэктна або не працаваць зусім.",
+            "backup_ver_ok" to "Азнаёміўся",
+            "backup_ver_banner" to "Версіі праграмы на абодвух тэлефонах мусяць супадаць",
+            "settings_import" to "Імпарт даных",
+            "settings_import_info" to "УВАГА: імпарт замяняе бягучыя налады, будзільнікі, падзеі, чаты і нататкі. Спачатку зрабіце экспарт.",
+            "import_done_restart" to "Імпарт завершаны. Перазапусціце праграму.",
+            "export_failed" to "Экспарт не атрымаўся: %s",
+            "import_failed" to "Імпарт не атрымаўся: %s",
+            "export_saved_downloads" to "Файл захаваны ў Downloads",
             "storage_title" to "Сховішча",
             "storage_total" to "Усяго занята: %s",
             "storage_received" to "Атрыманыя файлы (чаты)",
@@ -1660,7 +1794,6 @@ object L {
             "chat_select_all" to "Выбраць усе",
             "chat_download_video" to "Спампаваць відэа",
             "chat_video_saved" to "Відэа захавана",
-            "backup_update" to "Інтэрвал пошуку новых прылад",
             "bk_chat_btn" to "Чат",
             "skip" to "Прапусціць",
             "my_name_dialog_title" to "Як вас будуць бачыць іншыя?",
@@ -1936,6 +2069,21 @@ object L {
         ),
 
         "uk" to mapOf(
+            "sec_duress" to "Код примусу",
+            "sec_duress_info" to "При введенні цього коду замість PIN відкривається порожній другий профіль. Справжні дані приховані, але не видалені.",
+            "duress_new" to "Код примусу (4–8 цифр)",
+            "duress_same_as_main" to "Не має збігатися з основним PIN",
+            "duress_saved" to "Код примусу збережено",
+            "backup_ver_title" to "Версії програми",
+            "backup_ver_text" to "Зв'язок працює надійно лише якщо на обох телефонах однакова версія програми. За різних версій обмін повідомленнями та файлами може працювати некоректно або не працювати зовсім.",
+            "backup_ver_ok" to "Ознайомився",
+            "backup_ver_banner" to "Версії програми на обох телефонах мають збігатися",
+            "settings_import" to "Імпорт даних",
+            "settings_import_info" to "УВАГА: імпорт замінює поточні налаштування, будильники, події, чати та нотатки. Спершу зробіть експорт.",
+            "import_done_restart" to "Імпорт завершено. Перезапустіть програму.",
+            "export_failed" to "Експорт не вдався: %s",
+            "import_failed" to "Імпорт не вдався: %s",
+            "export_saved_downloads" to "Файл збережено в Downloads",
             "storage_title" to "Сховище",
             "storage_total" to "Всього зайнято: %s",
             "storage_received" to "Отримані файли (чати)",
@@ -2058,7 +2206,6 @@ object L {
             "chat_select_all" to "Вибрати всі",
             "chat_download_video" to "Завантажити відео",
             "chat_video_saved" to "Відео збережено",
-            "backup_update" to "Інтервал пошуку нових пристроїв",
             "bk_chat_btn" to "Чат",
             "skip" to "Пропустити",
             "my_name_dialog_title" to "Як вас бачитимуть інші?",
@@ -2334,6 +2481,21 @@ object L {
         ),
 
         "kk" to mapOf(
+            "sec_duress" to "Мәжбүрлеу коды",
+            "sec_duress_info" to "PIN орнына осы кодты енгізгенде бос екінші профиль ашылады. Нақты деректер жасырылады, бірақ жойылмайды.",
+            "duress_new" to "Мәжбүрлеу коды (4–8 сан)",
+            "duress_same_as_main" to "Негізгі PIN-мен сәйкес болмауы керек",
+            "duress_saved" to "Мәжбүрлеу коды сақталды",
+            "backup_ver_title" to "Қолданба нұсқалары",
+            "backup_ver_text" to "Байланыс екі телефонда да қолданбаның бірдей нұсқасы болғанда ғана сенімді жұмыс істейді. Нұсқалар әртүрлі болса, хабарлама мен файл алмасу қате жұмыс істеуі немесе мүлдем істемеуі мүмкін.",
+            "backup_ver_ok" to "Таныстым",
+            "backup_ver_banner" to "Екі телефондағы қолданба нұсқалары бірдей болуы керек",
+            "settings_import" to "Деректерді импорттау",
+            "settings_import_info" to "НАЗАР: импорт ағымдағы параметрлерді, оятқыштарды, оқиғаларды, чаттар мен жазбаларды ауыстырады. Алдымен экспорт жасаңыз.",
+            "import_done_restart" to "Импорт аяқталды. Қолданбаны қайта іске қосыңыз.",
+            "export_failed" to "Экспорт сәтсіз: %s",
+            "import_failed" to "Импорт сәтсіз: %s",
+            "export_saved_downloads" to "Файл Downloads ішіне сақталды",
             "storage_title" to "Қойма",
             "storage_total" to "Барлығы қолданылуда: %s",
             "storage_received" to "Алынған файлдар (чаттар)",
@@ -2456,7 +2618,6 @@ object L {
             "chat_select_all" to "Барлығын таңдау",
             "chat_download_video" to "Видеоны жүктеу",
             "chat_video_saved" to "Видео сақталды",
-            "backup_update" to "Жаңа құрылғыларды іздеу аралығы",
             "bk_chat_btn" to "Чат",
             "skip" to "Өткізіп жіберу",
             "my_name_dialog_title" to "Сізді басқалар қалай көреді?",
@@ -2732,6 +2893,21 @@ object L {
         ),
 
         "uz" to mapOf(
+            "sec_duress" to "Majburlash kodi",
+            "sec_duress_info" to "PIN o'rniga bu kod kiritilsa, bo'sh ikkinchi profil ochiladi. Haqiqiy ma'lumotlar yashiriladi, lekin o'chirilmaydi.",
+            "duress_new" to "Majburlash kodi (4–8 raqam)",
+            "duress_same_as_main" to "Asosiy PIN bilan bir xil bo'lmasligi kerak",
+            "duress_saved" to "Majburlash kodi saqlandi",
+            "backup_ver_title" to "Ilova versiyalari",
+            "backup_ver_text" to "Aloqa ikkala telefonda ham ilova versiyasi bir xil bo'lgandagina ishonchli ishlaydi. Versiyalar har xil bo'lsa, xabar va fayl almashinuvi noto'g'ri ishlashi yoki umuman ishlamasligi mumkin.",
+            "backup_ver_ok" to "Tanishdim",
+            "backup_ver_banner" to "Ikkala telefondagi ilova versiyalari bir xil bo'lishi kerak",
+            "settings_import" to "Ma'lumotlarni import qilish",
+            "settings_import_info" to "DIQQAT: import joriy sozlamalar, budilniklar, voqealar, chatlar va eslatmalarni almashtiradi. Avval eksport qiling.",
+            "import_done_restart" to "Import yakunlandi. Ilovani qayta ishga tushiring.",
+            "export_failed" to "Eksport muvaffaqiyatsiz: %s",
+            "import_failed" to "Import muvaffaqiyatsiz: %s",
+            "export_saved_downloads" to "Fayl Downloads ga saqlandi",
             "storage_title" to "Xotira",
             "storage_total" to "Jami band: %s",
             "storage_received" to "Qabul qilingan fayllar (chatlar)",
@@ -2854,7 +3030,6 @@ object L {
             "chat_select_all" to "Barchasini tanlash",
             "chat_download_video" to "Videoni yuklab olish",
             "chat_video_saved" to "Video saqlandi",
-            "backup_update" to "Yangi qurilmalarni qidirish oralig'i",
             "bk_chat_btn" to "Chat",
             "skip" to "O'tkazib yuborish",
             "my_name_dialog_title" to "Sizni boshqalar qanday ko'radi?",
@@ -3156,6 +3331,22 @@ object AppSettings {
     const val THEME_LIGHT = 1
     const val THEME_DARK = 2
 
+    fun isDuressEnabled(ctx: Context) = prefs(ctx).getBoolean("duress_enabled", false)
+    fun setDuressEnabled(ctx: Context, v: Boolean) { prefs(ctx).edit().putBoolean("duress_enabled", v).apply() }
+    fun getDuressLength(ctx: Context): Int = prefs(ctx).getInt("duress_len", 0)
+    fun setDuressPin(ctx: Context, pin: String?) {
+        val e = prefs(ctx).edit()
+        if (pin == null) e.remove("duress_pin").remove("duress_len")
+        else e.putString("duress_pin", hashPin(pin)).putInt("duress_len", pin.length)
+        e.apply()
+    }
+    fun verifyDuressPin(ctx: Context, entered: String): Boolean {
+        if (!isDuressEnabled(ctx)) return false
+        val s = prefs(ctx).getString("duress_pin", null) ?: return false
+        return s == hashPin(entered)
+    }
+    fun isBackupVerWarnSeen(ctx: Context) = prefs(ctx).getBoolean("backup_ver_warn_seen", false)
+    fun setBackupVerWarnSeen(ctx: Context, v: Boolean) { prefs(ctx).edit().putBoolean("backup_ver_warn_seen", v).apply() }
     fun isMyNamePromptShown(ctx: Context) = prefs(ctx).getBoolean("my_name_prompt_shown", false)
     fun setMyNamePromptShown(ctx: Context, v: Boolean) { prefs(ctx).edit().putBoolean("my_name_prompt_shown", v).apply() }
     fun getMyDisplayName(ctx: Context): String? = prefs(ctx).getString("my_display_name", null)
@@ -4147,15 +4338,15 @@ object BackupServiceHolder {
         }
     }
 
-    /** Локально переименовывает контакт. Имя видно только этому пользователю. */
     fun renameContact(context: Context, contactId: String, newName: String) {
         val trimmed = newName.trim()
         if (trimmed.isEmpty()) return
+        val target = contactByAnyKey(contactId)?.id ?: contactId
         _contacts.update { list ->
-            list.map { if (it.id == contactId) it.copy(name = trimmed) else it }
+            list.map { if (it.id == target) it.copy(name = trimmed) else it }
         }
         ChatStorage.saveContacts(context, _contacts.value)
-        if (_pendingReconnectAddress.value == contactId) {
+        if (_pendingReconnectAddress.value == target) {
             _pendingReconnectName.value = trimmed
             ChatStorage.saveLastDeviceName(context, trimmed)
         }
@@ -4163,9 +4354,10 @@ object BackupServiceHolder {
 
     fun resetContactName(context: Context, contactId: String) {
         var newName: String? = null
+        val target = contactByAnyKey(contactId)?.id ?: contactId
         _contacts.update { list ->
             list.map {
-                if (it.id == contactId) {
+                if (it.id == target) {
                     val n = it.deviceName.ifBlank { it.name }
                     newName = n
                     it.copy(name = n)
@@ -4173,7 +4365,7 @@ object BackupServiceHolder {
             }
         }
         ChatStorage.saveContacts(context, _contacts.value)
-        if (_pendingReconnectAddress.value == contactId && newName != null) {
+        if (_pendingReconnectAddress.value == target && newName != null) {
             _pendingReconnectName.value = newName
             ChatStorage.saveLastDeviceName(context, newName!!)
         }
@@ -5342,17 +5534,20 @@ object BackupServiceHolder {
                     }
                     duplicates.forEach { dup -> mergeContact(context, fromId = dup.id, intoId = primary.id) }
                 } else {
-                    if (realMac == null) {
-                        Log.d(TAG, "HELLO without MAC, deferring contact creation")
+                    val fallbackMac = realMac
+                        ?: mgr?.devices?.value?.singleOrNull()?.deviceAddress
+                            ?.takeIf { !isPlaceholderAddress(it) }
+                    if (fallbackMac == null) {
+                        Log.d(TAG, "HELLO without MAC and no single peer, deferring")
                         return
                     }
                     val displayName = peerName.ifBlank { L.t("peer_word") }
                     _contacts.update { list ->
                         list + Contact(
-                            id = realMac, name = displayName,
+                            id = fallbackMac, name = displayName,
                             deviceName = displayName, isOnline = true, deviceId = peerUuid)
                     }
-                    primaryId = realMac
+                    primaryId = fallbackMac
                 }
 
                 // primaryId — MAC. После обновления _contacts надо убедиться,
@@ -5564,7 +5759,9 @@ object BackupServiceHolder {
             }
             "B" -> {
                 val bl = rest.trim() == "1"
-                val targetId = pkContact?.id ?: contactByAnyKey(pk)?.id
+                val bySrcUuid = if (srcUuid.isNotBlank())
+                    _contacts.value.find { it.deviceId == srcUuid }?.id else null
+                val targetId = bySrcUuid ?: pkContact?.id ?: contactByAnyKey(pk)?.id
                 if (targetId != null) {
                     _contacts.update { list ->
                         list.map { if (it.id == targetId) it.copy(isBlocked = bl, blockedByMe = false) else it }
@@ -7709,6 +7906,7 @@ fun PinLockScreen(onUnlock: () -> Unit) {
     }
     val pinPresent = remember { AppSettings.getPinCode(context) != null }
     val pinLength = remember { AppSettings.getPinLength(context) }
+    val duressLength = remember { AppSettings.getDuressLength(context) }
     val bioEnabled = remember { AppSettings.isBiometricEnabled(context) }
 
     LaunchedEffect(remainingMs > 0L) {
@@ -7725,8 +7923,15 @@ fun PinLockScreen(onUnlock: () -> Unit) {
 
     fun tryUnlock() {
         if (isLockedOut) return
+        if (AppSettings.verifyDuressPin(context, pin)) {
+            PinLockout.resetOnSuccess(context)
+            Profile.enterDecoy(context)
+            onUnlock()
+            return
+        }
         if (pinPresent && AppSettings.verifyPin(context, pin)) {
             PinLockout.resetOnSuccess(context)
+            Profile.enterMain(context)
             onUnlock()
         } else {
             PinLockout.registerFailedAttempt(context)
@@ -7749,6 +7954,7 @@ fun PinLockScreen(onUnlock: () -> Unit) {
                 object : BiometricPrompt.AuthenticationCallback() {
                     override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
                         PinLockout.resetOnSuccess(context)
+                        Profile.enterMain(context)
                         onUnlock()
                     }
                 })
@@ -7788,8 +7994,10 @@ fun PinLockScreen(onUnlock: () -> Unit) {
                         onValueChange = { v ->
                             pin = v.filter { it.isDigit() }.take(8)
                             error = false
-                            if (pinPresent && pinLength > 0 && pin.length == pinLength &&
-                                AppSettings.verifyPin(context, pin))
+                            val fullMain = pinLength > 0 && pin.length == pinLength
+                            val fullDuress = duressLength > 0 && pin.length == duressLength
+                            if ((fullMain && AppSettings.verifyPin(context, pin)) ||
+                                (fullDuress && AppSettings.verifyDuressPin(context, pin)))
                                 tryUnlock()
                         },
                         label = { Text(L.t("pin_enter")) },
@@ -9917,6 +10125,8 @@ fun SettingsScreen() {
     var bioEnabled by remember { mutableStateOf(AppSettings.isBiometricEnabled(context)) }
     var showResetDialog by remember { mutableStateOf(false) }
     var showPinDialog by remember { mutableStateOf(false) }
+    var showDuressDialog by remember { mutableStateOf(false) }
+    var duressEnabled by remember { mutableStateOf(AppSettings.isDuressEnabled(context)) }
     var chatAutoConnectMode by remember { mutableStateOf(AppSettings.getChatAutoConnectMode(context)) }
     var showAutoConnectDialog by remember { mutableStateOf(false) }
 
@@ -9947,14 +10157,50 @@ fun SettingsScreen() {
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain")
     ) { uri ->
-        if (uri != null) {
-            exportScope.launch {
-                val ok = DataExporter.writeToUri(context, uri)
-                Toast.makeText(
-                    context,
-                    if (ok) L.t("export_done") else L.t("error"),
-                    Toast.LENGTH_SHORT
-                ).show()
+        if (uri != null) exportScope.launch {
+            try {
+                val text = DataBackup.build(context)
+                context.contentResolver.openOutputStream(uri)?.use {
+                    it.write(text.toByteArray(Charsets.UTF_8))
+                } ?: throw IllegalStateException("openOutputStream = null")
+                Toast.makeText(context, L.t("export_done"), Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Log.e("DataBackup", "export", e)
+                Toast.makeText(context, L.f("export_failed", e.message ?: "?"), Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) exportScope.launch {
+            try {
+                val text = context.contentResolver.openInputStream(uri)?.use {
+                    String(it.readBytes(), Charsets.UTF_8)
+                } ?: throw IllegalStateException("openInputStream = null")
+                if (!DataBackup.restore(context, text)) throw IllegalStateException("bad format")
+
+                BackupServiceHolder.shutdown()
+                HolidayNotifier.rescheduleAll(context)
+                val ap = context.getSharedPreferences("alarms", Context.MODE_PRIVATE)
+                ap.getString("alarm_ids", "").orEmpty().split(",").filter { it.isNotBlank() }.forEach { id ->
+                    if (ap.getBoolean("${id}_enabled", true)) {
+                        AlarmAlertActivity.scheduleAlarmInternal(
+                            context, id,
+                            ap.getInt("${id}_hour", 0), ap.getInt("${id}_minute", 0),
+                            ap.getString("${id}_desc", "") ?: "", ap.getString("${id}_tone", null),
+                            ap.getInt("${id}_days", 0), ap.getInt("${id}_snooze", 5)
+                        )
+                    }
+                }
+                L.lang = AppSettings.getLanguage(context)
+                ThemeState.init(context)
+                Toast.makeText(context, L.t("import_done_restart"), Toast.LENGTH_LONG).show()
+                (context as? Activity)?.recreate()
+            } catch (e: Exception) {
+                Log.e("DataBackup", "import", e)
+                Toast.makeText(context, L.f("import_failed", e.message ?: "?"), Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -10135,6 +10381,15 @@ fun SettingsScreen() {
                 Spacer(Modifier.height(10.dp))
                 Button(onClick = { showPinDialog = true }, modifier = Modifier.fillMaxWidth()) {
                     Text(L.t("sec_pin_change"), fontSize = 13.sp) }
+                Spacer(Modifier.height(10.dp))
+                SettingsToggle(L.t("sec_duress"), duressEnabled) { en ->
+                    if (en) showDuressDialog = true
+                    else {
+                        duressEnabled = false
+                        AppSettings.setDuressEnabled(context, false)
+                        AppSettings.setDuressPin(context, null)
+                    } }
+                Text(L.t("sec_duress_info"), fontSize = 11.sp, color = Color.Gray)
                 Spacer(Modifier.height(18.dp))
                 SettingsToggle(L.t("sec_bio"), bioEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) { en ->
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -10230,6 +10485,11 @@ fun SettingsScreen() {
             showResetDialog = false; Toast.makeText(context, L.t("settings_reset_done"), Toast.LENGTH_SHORT).show()
         }) { Text(L.t("reset_btn"), color = MaterialTheme.colorScheme.error) } },
         dismissButton = { TextButton(onClick = { showResetDialog = false }) { Text(L.t("cancel")) } })
+
+    if (showDuressDialog) DuressPinDialog(
+        onClose = { showDuressDialog = false },
+        onSet = { duressEnabled = true; showDuressDialog = false })
+
 
     if (showPinDialog) PinSetupDialog(
         onClose = { showPinDialog = false },
@@ -12124,6 +12384,41 @@ fun BackupCommunicationScreen() {
         return }
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Text(L.t("backup"), fontSize = 24.sp, fontWeight = FontWeight.Bold); Spacer(Modifier.height(8.dp))
+
+        var verWarnSeen by remember { mutableStateOf(AppSettings.isBackupVerWarnSeen(context)) }
+
+        Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Default.CheckCircle, null,
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    L.t("backup_ver_banner"),
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+
+        if (!verWarnSeen) AlertDialog(
+            onDismissRequest = { },
+            title = { Text(L.t("backup_ver_title")) },
+            text = { Text(L.t("backup_ver_text")) },
+            confirmButton = {
+                TextButton(onClick = {
+                    AppSettings.setBackupVerWarnSeen(context, true)
+                    verWarnSeen = true
+                }) { Text(L.t("backup_ver_ok")) }
+            }
+        )
         val dk = isSystemInDarkTheme()
         val cb = if (dk) Color(0xFF6B6B6B) else Color(0xFFC9C9C9)
         val ct = if (dk) Color.White else Color.Black
@@ -13830,13 +14125,6 @@ fun ChatScreenSimple(
                 }
             }
 
-            if (!selectionMode && isBlocked) {
-                Surface(color = Color(0xFFFFEBEE), modifier = Modifier.fillMaxWidth()) {
-                    Text(if (blockedByMe) L.t("chat_you_blocked") else L.t("chat_peer_blocked"),
-                        fontSize = 12.sp, color = Color(0xFFB71C1C), modifier = Modifier.padding(8.dp))
-                }
-            }
-
             val replying = replyingTo
             if (replying != null && !selectionMode) {
                 Surface(color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.fillMaxWidth()) {
@@ -13879,7 +14167,32 @@ fun ChatScreenSimple(
                 }
             }
 
-            if (!selectionMode) {
+            if (!selectionMode && isBlocked) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier.fillMaxWidth().imePadding()
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            Icons.Default.Block, null,
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            if (blockedByMe) L.t("chat_you_blocked") else L.t("chat_peer_blocked"),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+
+            if (!selectionMode && !isBlocked) {
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -14750,4 +15063,49 @@ private fun formatCountdownWidgetText(diffMs: Long, daysWord: String): String {
     sb.append('\u00A0').append('\u00A0')
     sb.append("%02d\u00A0%s".format(s, wS))
     return sb.toString()
+}
+
+
+@Composable
+private fun DuressPinDialog(onClose: () -> Unit, onSet: () -> Unit) {
+    val context = LocalContext.current
+    var step by remember { mutableStateOf(0) }
+    var first by remember { mutableStateOf("") }
+    var pin by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+    Dialog(onDismissRequest = onClose) {
+        Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface, tonalElevation = 6.dp) {
+            Column(Modifier.padding(20.dp)) {
+                Text(if (step == 0) L.t("duress_new") else L.t("pin_repeat"),
+                    fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(pin, { v -> pin = v.filter { it.isDigit() }.take(8); error = "" },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    singleLine = true, modifier = Modifier.fillMaxWidth())
+                if (error.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(error, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                }
+                Spacer(Modifier.height(16.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onClose, modifier = Modifier.weight(1f)) { Text(L.t("cancel")) }
+                    Button(onClick = {
+                        when {
+                            pin.length < 4 -> error = L.t("pin_short")
+                            AppSettings.verifyPin(context, pin) -> error = L.t("duress_same_as_main")
+                            step == 0 -> { first = pin; pin = ""; step = 1 }
+                            pin != first -> { error = L.t("pin_mismatch"); pin = ""; step = 0; first = "" }
+                            else -> {
+                                AppSettings.setDuressPin(context, pin)
+                                AppSettings.setDuressEnabled(context, true)
+                                Toast.makeText(context, L.t("duress_saved"), Toast.LENGTH_SHORT).show()
+                                onSet()
+                            }
+                        }
+                    }, modifier = Modifier.weight(1f)) { Text(if (step == 0) ">" else L.t("save")) }
+                }
+            }
+        }
+    }
 }
