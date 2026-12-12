@@ -10449,10 +10449,28 @@ fun SettingsScreen() {
         }
         SettingsSection(L.t("settings_export")) {
             Button(onClick = {
-                exportLauncher.launch("universal_export_${java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.US).format(java.util.Date())}.txt")
+                try {
+                    exportLauncher.launch("universal_backup_${System.currentTimeMillis()}.txt")
+                } catch (e: Exception) {
+                    exportScope.launch {
+                        val ok = DataBackup.saveToDownloads(context)
+                        Toast.makeText(
+                            context,
+                            if (ok) L.t("export_saved_downloads") else L.f("export_failed", e.message ?: "?"),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             }, modifier = Modifier.fillMaxWidth()) { Text(L.t("settings_export")) }
             Spacer(Modifier.height(6.dp))
             Text(L.t("settings_export_info"), fontSize = 11.sp, color = Color.Gray)
+
+            Spacer(Modifier.height(14.dp))
+
+            Button(onClick = { importLauncher.launch(arrayOf("text/plain")) },
+                modifier = Modifier.fillMaxWidth()) { Text(L.t("settings_import")) }
+            Spacer(Modifier.height(6.dp))
+            Text(L.t("settings_import_info"), fontSize = 11.sp, color = Color.Gray)
         }
 
         // ==================== Сброс ====================
