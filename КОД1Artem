@@ -417,6 +417,12 @@ object HolidayNotifier {
                     set(baseYear, h.month - 1, h.day, 12, 0, 0)
                     set(java.util.Calendar.MILLISECOND, 0)
                 }
+                // быстрая перемотка от старой базовой даты к настоящему, иначе лимит 500 шагов не доедет до сегодня
+                if (c.timeInMillis < start) {
+                    val behind = (start - c.timeInMillis) / 86_400_000L
+                    val skip = (behind / step) * step
+                    if (skip > 0) c.add(java.util.Calendar.DAY_OF_YEAR, skip.toInt())
+                }
                 while (c.timeInMillis <= horizon && out.size < limit && guard < 500) {
                     guard++
                     if (c.timeInMillis >= start) out.add(c.timeInMillis)
@@ -543,11 +549,15 @@ class HolidayReminderReceiver : BroadcastReceiver() {
         val dateStr = if (year == 0) "%d.%02d".format(day, month) else "%d.%02d.%d".format(day, month, year)
 
         val nm = c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channelId = if (melody.isBlank()) HolidayNotifier.CHANNEL
+        else HolidayNotifier.CHANNEL + "_" + melody.hashCode()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            nm.getNotificationChannel(HolidayNotifier.CHANNEL) == null) {
+            nm.getNotificationChannel(channelId) == null) {
             nm.createNotificationChannel(NotificationChannel(
-                HolidayNotifier.CHANNEL, L.t("calendar_events"),
-                NotificationManager.IMPORTANCE_HIGH))
+                channelId, L.t("calendar_events"), NotificationManager.IMPORTANCE_HIGH).apply {
+                if (melody.isNotBlank()) setSound(Uri.parse(melody),
+                    AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()) })
         }
         val open = PendingIntent.getActivity(
             c, nid, Intent(c, MainActivity::class.java).apply {
@@ -555,7 +565,7 @@ class HolidayReminderReceiver : BroadcastReceiver() {
                 putExtra("open_calendar", true)
             }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
-        val builder = NotificationCompat.Builder(c, HolidayNotifier.CHANNEL)
+        val builder = NotificationCompat.Builder(c, channelId)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle(L.t("event_reminder"))
             .setContentText("$title — $dateStr")
@@ -563,6 +573,8 @@ class HolidayReminderReceiver : BroadcastReceiver() {
             .setAutoCancel(true)
 
         nm.notify(nid, builder.build())
+        // повторяющиеся события: достраиваем будущие срабатывания, чтобы напоминания не кончались
+        try { HolidayNotifier.rescheduleAll(c) } catch (_: Exception) {}
     }
 }
 
@@ -6136,39 +6148,31 @@ class BackupCommunicationService : Service() {
 
 class AlarmForegroundService : Service() {
     companion object {
-        private const val CHANNEL_ID = "alarm_fg_channel"
-        private const val NOTIFICATION_ID = 7001
         fun start(context: Context, extras: Intent.() -> Unit) {
             val i = Intent(context, AlarmForegroundService::class.java).apply(extras)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(i)
-            else context.startService(i) } }
+            try { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(i)
+            else context.startService(i) }
+            catch (e: Exception) { Log.w("AlarmFG", "start: ${e.message}") } }
+        fun stop(context: Context) {
+            try { context.stopService(Intent(context, AlarmForegroundService::class.java)) } catch (_: Exception) {} } }
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (nm.getNotificationChannel(CHANNEL_ID) == null) nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, L.t("alarm_fg_channel"), NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) }) }
-        val pi = PendingIntent.getActivity(this, 0,
-            Intent(this, AlarmAlertActivity::class.java).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val fg = NotificationCompat.Builder(this, CHANNEL_ID).setContentTitle(L.t("alarm_title"))
-            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(pi).setOngoing(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW).build()
-        startForeground(NOTIFICATION_ID, fg)
-        val alertIntent = Intent(this, AlarmAlertActivity::class.java).apply {
-            putExtra("ALARM_ID", intent?.getStringExtra("ALARM_ID"))
-            putExtra("ALARM_HOUR", intent?.getIntExtra("ALARM_HOUR", 0))
-            putExtra("ALARM_MINUTE", intent?.getIntExtra("ALARM_MINUTE", 0))
-            putExtra("ALARM_DESC", intent?.getStringExtra("ALARM_DESC"))
-            putExtra("SNOOZE_MINUTES", intent?.getIntExtra("SNOOZE_MINUTES", 5))
-            putExtra("DAYS_OF_WEEK", intent?.getIntExtra("DAYS_OF_WEEK", 0))
-            putExtra("ALARM_TONE", intent?.getStringExtra("ALARM_TONE"))
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                    or Intent.FLAG_ACTIVITY_NO_USER_ACTION or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS) }
-        try { startActivity(alertIntent) } catch (e: Exception) { Log.e("AlarmFG", "startActivity failed: ${e.message}", e) }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE)
-        else { @Suppress("DEPRECATION") stopForeground(true) }
-        stopSelf(); return START_NOT_STICKY } }
+        val id = intent?.getStringExtra("ALARM_ID") ?: run { stopSelf(); return START_NOT_STICKY }
+        val hh = intent.getIntExtra("ALARM_HOUR", 0); val mm = intent.getIntExtra("ALARM_MINUTE", 0)
+        val desc = intent.getStringExtra("ALARM_DESC") ?: L.t("alarm_title")
+        val sn = intent.getIntExtra("SNOOZE_MINUTES", 5); val dw = intent.getIntExtra("DAYS_OF_WEEK", 0)
+        val tone = intent.getStringExtra("ALARM_TONE")
+        try { startForeground(id.hashCode(), AlarmRing.buildNotification(this, id, hh, mm, desc, sn, dw, tone)) }
+        catch (e: Exception) { Log.w("AlarmFG", "startForeground: ${e.message}"); stopSelf(); return START_NOT_STICKY }
+        if (!AlarmSoundPlayer.isPlaying) AlarmSoundPlayer.start(this, tone, AppSettings.isAlarmGradualVolume(this))
+        try { startActivity(Intent(this, AlarmAlertActivity::class.java).apply {
+            putExtra("ALARM_ID", id); putExtra("ALARM_HOUR", hh); putExtra("ALARM_MINUTE", mm)
+            putExtra("ALARM_DESC", desc); putExtra("SNOOZE_MINUTES", sn)
+            putExtra("DAYS_OF_WEEK", dw); putExtra("ALARM_TONE", tone)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_USER_ACTION) })
+        } catch (e: Exception) { Log.w("AlarmFG", "startActivity: ${e.message}") }
+        return START_NOT_STICKY }
+    override fun onDestroy() { if (AlarmRing.activeId == null) AlarmSoundPlayer.stop(); super.onDestroy() } }
 
 class TimerForegroundService : Service() {
     companion object {
@@ -6196,7 +6200,7 @@ class TimerForegroundService : Service() {
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(pi).setFullScreenIntent(pi, true)
             .setPriority(NotificationCompat.PRIORITY_MAX).setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC).setOngoing(true).setAutoCancel(false)
-            .setSound(null).setVibrate(longArrayOf(0, 800, 400, 800, 400)).build()
+            .setSound(null).setVibrate(longArrayOf(0, 800, 400, 800, 400)).addAction(0, L.t("timer_stop"), TimerControl.stopPi(this)).build()
         startForeground(NOTIFICATION_ID, n)
         if (!TimerSoundPlayer.isPlaying) TimerSoundPlayer.start(this, AppSettings.getTimerSoundUri(this))
         try { startActivity(fsi) } catch (e: Exception) { Log.w("TimerFG", "startActivity failed: ${e.message}") }
@@ -6417,12 +6421,12 @@ fun CalendarScreen() {
         var repeatMode by remember(ex) { mutableStateOf(ex?.repeatMode ?: 0) }
         var repeatN by remember(ex) { mutableStateOf(ex?.repeatN ?: 1) }
         val rem = remember(ex) { mutableStateListOf<Long>().apply { ex?.reminders?.let { addAll(it) } } }
-        val melodies = remember(ex) {
-            mutableStateListOf<String?>().apply {
-                ex?.melodyUris?.let { addAll(it) }
-                while (size < rem.size) add(null)
-            }
-        }
+        var melodyPickIdx by remember(ex) { mutableStateOf(-1) }
+        val melodyPicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+            if (r.resultCode == Activity.RESULT_OK && melodyPickIdx in melodies.indices) {
+                @Suppress("DEPRECATION")
+                val u = r.data?.getParcelableExtra<Uri>(RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+                melodies[melodyPickIdx] = u?.toString() } }
 
         AlertDialog(
             onDismissRequest = { editorOpen = false },
@@ -6481,6 +6485,14 @@ fun CalendarScreen() {
                                         rc.get(java.util.Calendar.YEAR), rc.get(java.util.Calendar.HOUR_OF_DAY),
                                         rc.get(java.util.Calendar.MINUTE)))
                                 }
+                                TextButton(onClick = { melodyPickIdx = i
+                                    melodyPicker.launch(Intent(RingtoneManager.ACTION_RINGTONE_PICKER).apply {
+                                        putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_NOTIFICATION)
+                                        putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true)
+                                        putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, true)
+                                        putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, L.t("holiday_melody_pick"))
+                                        melodies.getOrNull(i)?.let { putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, Uri.parse(it)) } }) }) {
+                                    Text(if (melodies.getOrNull(i) == null) L.t("holiday_melody") else L.t("holiday_melody_set"), fontSize = 12.sp) }
                                 IconButton(onClick = {
                                     rem.removeAt(i)
                                     if (i < melodies.size) melodies.removeAt(i)
@@ -7309,16 +7321,6 @@ class MainActivity : ComponentActivity() {
         try { BackupServiceHolder.getManager()?.refreshAfterResume() } catch (_: Exception) {}
         try { BackupServiceHolder.requestSync(this) } catch (_: Exception) {}
 
-        // -- Перезапуск сервиса виджета, если виджет есть на экране --
-        try {
-            val mgr = android.appwidget.AppWidgetManager.getInstance(this)
-            val ids = mgr.getAppWidgetIds(
-                android.content.ComponentName(this, CountdownWidgetProvider::class.java))
-            if (ids.isNotEmpty()) {
-                CountdownWidgetService.start(this)
-                CountdownWidgetProvider.updateAll(this)
-            }
-        } catch (_: Exception) {}
     }
 
     override fun onPause() { super.onPause(); isForeground = false }
@@ -9497,9 +9499,11 @@ fun AlarmScreen() {
             e.putInt("${a.id}_snooze", a.snoozeMinutes); e.putInt("${a.id}_days", a.daysOfWeek) }; e.apply() }
     fun schedule(a: AlarmItem) { if (a.isEnabled) AlarmAlertActivity.scheduleAlarmInternal(context, a.id, a.hour, a.minute, a.description, a.toneUri, a.daysOfWeek, a.snoozeMinutes) }
     fun cancel(a: AlarmItem) { AlarmAlertActivity.cancelAlarm(context, a.id) }
-    fun delete(a: AlarmItem) { cancel(a); AlarmAlertActivity.deleteAlarmFromPrefs(context, a.id); load() }
+    fun delete(a: AlarmItem) { if (AlarmRing.activeId == a.id) AlarmRing.stopRing(context, a.id)
+        cancel(a); AlarmAlertActivity.deleteAlarmFromPrefs(context, a.id); load() }
     fun toggle(a: AlarmItem, en: Boolean) { val u = a.copy(isEnabled = en); val nl = alarms.map { if (it.id == a.id) u else it }
-        save(nl); alarms = nl; if (en) schedule(u) else cancel(a)
+        save(nl); alarms = nl
+        if (en) schedule(u) else { if (AlarmRing.activeId == a.id) AlarmRing.stopRing(context, a.id); cancel(a) }
         scope.launch {
             snackbarHostState.showSnackbar(
                 if (en) L.f("alarm_enabled_on", "${a.hour.toString().padStart(2,'0')}:${a.minute.toString().padStart(2,'0')}")
@@ -9646,8 +9650,22 @@ object TimerScheduler {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         am.cancel(pi); pi.cancel() } }
 
+object TimerControl {
+    const val ACTION_STOP = "com.example.universalforchp.TIMER_STOP"
+    fun stopPi(c: Context): PendingIntent = PendingIntent.getBroadcast(c, 4243,
+        Intent(c, TimerReceiver::class.java).setAction(ACTION_STOP),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    fun stopAll(c: Context) {
+        TimerScheduler.cancel(c); TimerSoundPlayer.stop(); TimerForegroundService.stop(c)
+        (c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(1002)
+        c.getSharedPreferences("timer", Context.MODE_PRIVATE).edit()
+            .putLong("timer_end_ms", 0).putLong("timer_paused_remaining_ms", 0).putLong("timer_total_ms", 0)
+            .putBoolean("timer_overtime_mode", false).putLong("timer_finished_at", 0).apply()
+        MainActivity.pendingTimerFlow.value = false } }
+
 class TimerReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == TimerControl.ACTION_STOP) { TimerControl.stopAll(context); return }
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         @Suppress("DEPRECATION")
         val wl = pm.newWakeLock(PowerManager.FULL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE, "TimerReceiver::wake")
@@ -9657,7 +9675,6 @@ class TimerReceiver : BroadcastReceiver() {
                 .putBoolean("timer_overtime_mode", true).putLong("timer_finished_at", System.currentTimeMillis()).apply()
             TimerForegroundService.start(context)
         } finally { try { if (wl.isHeld) wl.release() } catch (_: Exception) {} } } }
-
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val a = intent.action ?: return
@@ -9669,7 +9686,9 @@ class BootReceiver : BroadcastReceiver() {
             if (ids.isNotBlank()) ids.split(",").forEach { id -> if (id.isBlank() || !ap.getBoolean("${id}_enabled", true)) return@forEach
                 AlarmAlertActivity.scheduleAlarmInternal(context, id, ap.getInt("${id}_hour", 0), ap.getInt("${id}_minute", 0),
                     ap.getString("${id}_desc", "") ?: "", ap.getString("${id}_tone", null), ap.getInt("${id}_days", 0), ap.getInt("${id}_snooze", 5)) }
-        } catch (_: Exception) {} } }
+        } catch (_: Exception) {}
+        try { HolidayNotifier.rescheduleAll(context) } catch (_: Exception) {} } }
+
 
 @Composable
 fun TimerScreen() {
@@ -9709,12 +9728,8 @@ fun TimerScreen() {
     fun resume() { val r = prefs.getLong("timer_paused_remaining_ms", 0); if (r <= 0) return
         prefs.edit().putLong("timer_end_ms", System.currentTimeMillis() + r).putLong("timer_paused_remaining_ms", 0).apply()
         TimerScheduler.schedule(context, r); running = true; paused = false }
-    fun stopAll() { TimerScheduler.cancel(context); TimerSoundPlayer.stop(); TimerForegroundService.stop(context)
-        (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(1002)
-        prefs.edit().putLong("timer_end_ms", 0).putLong("timer_paused_remaining_ms", 0).putLong("timer_total_ms", 0)
-            .putBoolean("timer_overtime_mode", false).putLong("timer_finished_at", 0).apply()
-        running = false; paused = false; overtime = false; total = 0L; rem = 0L; h = 0; m = 0; s = 0; overtimeMs = 0
-        MainActivity.pendingTimerFlow.value = false }
+    fun stopAll() { TimerControl.stopAll(context)
+        running = false; paused = false; overtime = false; total = 0L; rem = 0L; h = 0; m = 0; s = 0; overtimeMs = 0 }
 
     Column(
         Modifier
@@ -10207,7 +10222,7 @@ fun SettingsScreen() {
                             if (code != lang) {
                                 AppSettings.setLanguage(context, code)
                                 L.lang = code
-                                try { CountdownWidgetProvider.updateAll(context) } catch (_: Exception) {}
+
                                 Toast.makeText(context, L.t("settings_updated_restart"), Toast.LENGTH_SHORT).show()
                                 activity?.recreate() } }) } } } }
 
@@ -10647,8 +10662,6 @@ fun CountdownScreen() {
     fun save(l: List<CountdownEvent>) {
         events = l
         CountdownStorage.save(context, l)
-        // мгновенно обновляем виджет, если он есть
-        try { CountdownWidgetProvider.updateAll(context) } catch (_: Exception) {}
     }
 
     Scaffold(
@@ -10967,83 +10980,153 @@ object ExpressionParser {
     }
 }
 
-@SuppressLint("MissingPermission")
+// ==================== Управление звонком будильника ====================
+object AlarmRing {
+    const val ACTION_DISMISS = "com.example.universalforchp.ALARM_DISMISS"
+    const val ACTION_SNOOZE  = "com.example.universalforchp.ALARM_SNOOZE"
+    const val ACTION_TIMEOUT = "com.example.universalforchp.ALARM_TIMEOUT"
+    const val ONE_SHOT_TIMEOUT_MS = 30_000L        // одноразовый сам гаснет через 30 с
+    const val REPEAT_TIMEOUT_MS   = 5 * 60_000L    // повторяющийся — через 5 мин
+
+    @Volatile var activeId: String? = null
+    val stopTick = MutableStateFlow(0L)
+
+    private fun actionPi(c: Context, action: String, id: String, hh: Int, mm: Int,
+                         desc: String, sn: Int, dw: Int, tone: String?): PendingIntent =
+        PendingIntent.getBroadcast(c, id.hashCode(),
+            Intent(c, AlarmReceiver::class.java).setAction(action).apply {
+                putExtra("ALARM_ID", id); putExtra("ALARM_HOUR", hh); putExtra("ALARM_MINUTE", mm)
+                putExtra("ALARM_DESC", desc); putExtra("SNOOZE_MINUTES", sn)
+                putExtra("DAYS_OF_WEEK", dw); putExtra("ALARM_TONE", tone) },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+
+    fun ensureChannel(c: Context): String {
+        val vib = AppSettings.isAlarmVibrate(c)
+        val ch = if (vib) "alarm_channel_vib" else "alarm_channel_silent"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = c.getSystemService(NotificationManager::class.java)
+            if (nm.getNotificationChannel(ch) == null) nm.createNotificationChannel(
+                NotificationChannel(ch, L.t("alarm_channel"), NotificationManager.IMPORTANCE_HIGH).apply {
+                    enableVibration(vib)
+                    if (vib) setVibrationPattern(longArrayOf(0, 800, 400, 800, 400))
+                    setSound(null, null)
+                    lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC; setShowBadge(true) }) }
+        return ch }
+
+    fun buildNotification(c: Context, id: String, hh: Int, mm: Int,
+                          desc: String, sn: Int, dw: Int, tone: String?): android.app.Notification {
+        val ch = ensureChannel(c)
+        val ai = Intent(c, AlarmAlertActivity::class.java).apply {
+            putExtra("ALARM_ID", id); putExtra("ALARM_HOUR", hh); putExtra("ALARM_MINUTE", mm)
+            putExtra("ALARM_DESC", desc); putExtra("SNOOZE_MINUTES", sn)
+            putExtra("DAYS_OF_WEEK", dw); putExtra("ALARM_TONE", tone)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_USER_ACTION) }
+        val pi = PendingIntent.getActivity(c, id.hashCode(), ai, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val b = NotificationCompat.Builder(c, ch)
+            .setContentTitle(L.t("alarm_title"))
+            .setContentText(L.f("alarm_started_text", desc, String.format(Locale.US, "%02d:%02d", hh, mm)))
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(pi)
+            .setFullScreenIntent(pi, true).setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_ALARM).setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(true).setAutoCancel(false).setSound(null)
+            .addAction(0, L.t("alarm_dismiss"), actionPi(c, ACTION_DISMISS, id, hh, mm, desc, sn, dw, tone))
+            .addAction(0, L.t("alarm_snooze"), actionPi(c, ACTION_SNOOZE, id, hh, mm, desc, sn, dw, tone))
+            .setDeleteIntent(actionPi(c, ACTION_DISMISS, id, hh, mm, desc, sn, dw, tone))
+        if (AppSettings.isAlarmVibrate(c)) b.setVibrate(longArrayOf(0, 800, 400, 800, 400))
+        return b.build() }
+
+    private fun timeoutPi(c: Context, id: String): PendingIntent =
+        PendingIntent.getBroadcast(c, id.hashCode(),
+            Intent(c, AlarmReceiver::class.java).setAction(ACTION_TIMEOUT).putExtra("ALARM_ID", id),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+
+    fun scheduleTimeout(c: Context, id: String, dw: Int) {
+        val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val after = if (dw == 0) ONE_SHOT_TIMEOUT_MS else REPEAT_TIMEOUT_MS
+        try { am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + after, timeoutPi(c, id)) }
+        catch (e: Exception) { Log.w("AlarmRing", "timeout schedule: ${e.message}") } }
+
+    /** Глушит текущий звонок: звук, сервис, уведомление, сторож. */
+    fun stopRing(c: Context, id: String) {
+        AlarmSoundPlayer.stop()
+        try { (c.getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(timeoutPi(c, id)) } catch (_: Exception) {}
+        AlarmForegroundService.stop(c)
+        NotificationManagerCompat.from(c).cancel(id.hashCode())
+        if (activeId == id) activeId = null
+        stopTick.value = stopTick.value + 1 }
+
+    /** «Выключить»: гасит звонок; повторяющему ставит следующий раз, одноразовый гасит навсегда. */
+    fun dismiss(c: Context, id: String, dw: Int) {
+        stopRing(c, id)
+        AlarmAlertActivity.cancelAlarm(c, id)
+        if (dw == 0) { AlarmAlertActivity.disableAlarmInPrefs(c, id) }
+        else {
+            val p = c.getSharedPreferences("alarms", Context.MODE_PRIVATE)
+            if (p.getString("alarm_ids", "").orEmpty().split(",").contains(id) && p.getBoolean("${id}_enabled", true))
+                AlarmAlertActivity.scheduleAlarmInternal(c, id, p.getInt("${id}_hour", 0), p.getInt("${id}_minute", 0),
+                    p.getString("${id}_desc", "") ?: "", p.getString("${id}_tone", null),
+                    p.getInt("${id}_days", dw), p.getInt("${id}_snooze", 5)) } }
+
+    fun snooze(c: Context, id: String, desc: String, sn: Int, dw: Int, tone: String?) {
+        stopRing(c, id)
+        AlarmAlertActivity.cancelAlarm(c, id)
+        val cal = Calendar.getInstance().apply {
+            add(Calendar.MINUTE, sn.coerceAtLeast(1)); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0) }
+        AlarmAlertActivity.scheduleAlarmInternal(c, id, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE),
+            desc, tone, dw, sn, exactTimeMillis = cal.timeInMillis, isSnooze = true) }
+}
+
 class AlarmReceiver : BroadcastReceiver() {
     @SuppressLint("MissingPermission")
     override fun onReceive(context: Context, intent: Intent) {
+        val id = intent.getStringExtra("ALARM_ID") ?: return
+        when (intent.action) {
+            AlarmRing.ACTION_DISMISS -> { AlarmRing.dismiss(context, id, intent.getIntExtra("DAYS_OF_WEEK", 0)); return }
+            AlarmRing.ACTION_SNOOZE -> { AlarmRing.snooze(context, id, intent.getStringExtra("ALARM_DESC") ?: "",
+                intent.getIntExtra("SNOOZE_MINUTES", 5), intent.getIntExtra("DAYS_OF_WEEK", 0),
+                intent.getStringExtra("ALARM_TONE")); return }
+            AlarmRing.ACTION_TIMEOUT -> { if (AlarmRing.activeId == id) AlarmRing.stopRing(context, id); return } }
+        val p = context.getSharedPreferences("alarms", Context.MODE_PRIVATE)
+        val known = p.getString("alarm_ids", "").orEmpty().split(",").contains(id)
+        val isSnooze = intent.getBooleanExtra("IS_SNOOZE", false)
+        if (known && !isSnooze && !p.getBoolean("${id}_enabled", true)) return
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         @Suppress("DEPRECATION")
         val wl = pm.newWakeLock(PowerManager.FULL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE, "AlarmReceiver::wake")
         try { wl.acquire(60_000L) } catch (_: Exception) {}
         try {
-            val id = intent.getStringExtra("ALARM_ID") ?: return
-            val hh = intent.getIntExtra("ALARM_HOUR", 0)
-            val mm = intent.getIntExtra("ALARM_MINUTE", 0)
+            val hh = intent.getIntExtra("ALARM_HOUR", 0); val mm = intent.getIntExtra("ALARM_MINUTE", 0)
             val desc = intent.getStringExtra("ALARM_DESC") ?: L.t("alarm_title")
             val sn = intent.getIntExtra("SNOOZE_MINUTES", 5)
             val dw = intent.getIntExtra("DAYS_OF_WEEK", 0)
             val tone = intent.getStringExtra("ALARM_TONE")
-            if (dw != 0) {
-                val p = context.getSharedPreferences("alarms", Context.MODE_PRIVATE)
-                val ids = p.getString("alarm_ids", "").orEmpty().split(",")
-                if (ids.contains(id) && p.getBoolean("${id}_enabled", true)) {
-                    val oh = p.getInt("${id}_hour", hh)
-                    val om = p.getInt("${id}_minute", mm)
-                    val od = p.getString("${id}_desc", desc) ?: desc
-                    val ot = p.getString("${id}_tone", tone)
-                    val os = p.getInt("${id}_snooze", sn)
-                    val odw = p.getInt("${id}_days", dw)
-                    val next = AlarmAlertActivity.calculateNextAlarmTime(oh, om, odw, true)
-                    AlarmAlertActivity.scheduleAlarmInternal(context, id, next.first, next.second, od, ot, odw, os)
-                }
-            }
-            val vibrateOn = AppSettings.isAlarmVibrate(context)
-            val channelId = if (vibrateOn) "alarm_channel_vib" else "alarm_channel_silent"
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val nm = context.getSystemService(NotificationManager::class.java)
-                if (nm.getNotificationChannel(channelId) == null) nm.createNotificationChannel(
-                    NotificationChannel(channelId, L.t("alarm_channel"), NotificationManager.IMPORTANCE_HIGH).apply {
-                        enableVibration(vibrateOn)
-                        if (vibrateOn) setVibrationPattern(longArrayOf(0, 800, 400, 800, 400))
-                        setSound(null, null)
-                        lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC; setShowBadge(true) })
-            }
-            val ai = Intent(context, AlarmAlertActivity::class.java).apply {
-                putExtra("ALARM_ID", id); putExtra("ALARM_HOUR", hh); putExtra("ALARM_MINUTE", mm)
-                putExtra("ALARM_DESC", desc); putExtra("SNOOZE_MINUTES", sn)
-                putExtra("DAYS_OF_WEEK", dw); putExtra("ALARM_TONE", tone)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                        or Intent.FLAG_ACTIVITY_NO_USER_ACTION or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
-            }
-            val pi = PendingIntent.getActivity(context, id.hashCode(), ai, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-            val notifVibrate = if (AppSettings.isAlarmVibrate(context)) longArrayOf(0, 800, 400, 800, 400) else null
-            val timeStr = String.format(Locale.US, "%02d:%02d", hh, mm)
-            val nBuilder = NotificationCompat.Builder(context, channelId)
-                .setContentTitle(L.t("alarm_title"))
-                .setContentText(L.f("alarm_started_text", desc, timeStr))
-                .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(pi)
-                .setFullScreenIntent(pi, true).setPriority(NotificationCompat.PRIORITY_MAX)
-                .setCategory(NotificationCompat.CATEGORY_ALARM).setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .setOngoing(true).setAutoCancel(false).setSound(null)
-            if (notifVibrate != null) nBuilder.setVibrate(notifVibrate)
-            NotificationManagerCompat.from(context).notify(id.hashCode(), nBuilder.build())
+            if (dw != 0 && known && p.getBoolean("${id}_enabled", true))
+                AlarmAlertActivity.scheduleAlarmInternal(context, id, p.getInt("${id}_hour", hh), p.getInt("${id}_minute", mm),
+                    p.getString("${id}_desc", desc) ?: desc, p.getString("${id}_tone", tone),
+                    p.getInt("${id}_days", dw), p.getInt("${id}_snooze", sn))
+            if (dw == 0 && !isSnooze) AlarmAlertActivity.disableAlarmInPrefs(context, id)
+            AlarmRing.activeId?.takeIf { it != id }?.let { AlarmRing.stopRing(context, it) }
+            AlarmRing.activeId = id
+            AlarmRing.scheduleTimeout(context, id, dw)
+            NotificationManagerCompat.from(context).notify(id.hashCode(),
+                AlarmRing.buildNotification(context, id, hh, mm, desc, sn, dw, tone))
             AlarmSoundPlayer.start(context, tone, AppSettings.isAlarmGradualVolume(context))
-            var started = false
-            try { context.startActivity(ai); started = true }
-            catch (e: Exception) { Log.w("AlarmReceiver", "direct startActivity failed: ${e.message}") }
-            if (!started) AlarmForegroundService.start(context) {
+            try { context.startActivity(Intent(context, AlarmAlertActivity::class.java).apply {
                 putExtra("ALARM_ID", id); putExtra("ALARM_HOUR", hh); putExtra("ALARM_MINUTE", mm)
                 putExtra("ALARM_DESC", desc); putExtra("SNOOZE_MINUTES", sn)
                 putExtra("DAYS_OF_WEEK", dw); putExtra("ALARM_TONE", tone)
-            }
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_USER_ACTION) })
+            } catch (e: Exception) { Log.w("AlarmReceiver", "startActivity: ${e.message}") }
+            AlarmForegroundService.start(context) {
+                putExtra("ALARM_ID", id); putExtra("ALARM_HOUR", hh); putExtra("ALARM_MINUTE", mm)
+                putExtra("ALARM_DESC", desc); putExtra("SNOOZE_MINUTES", sn)
+                putExtra("DAYS_OF_WEEK", dw); putExtra("ALARM_TONE", tone) }
         } finally { try { if (wl.isHeld) wl.release() } catch (_: Exception) {} }
     }
 }
 
-// ==================== AlarmAlertActivity ====================
+
 class AlarmAlertActivity : ComponentActivity() {
-    private var autoDismissHandler: Handler? = null
-    private var autoDismissRunnable: Runnable? = null
     private lateinit var alarmId: String
     private var hour: Int = 0; private var minute: Int = 0
     private var alarmDescription: String = ""; private var snoozeMinutes: Int = 5; private var daysOfWeek: Int = 0
@@ -11054,9 +11137,8 @@ class AlarmAlertActivity : ComponentActivity() {
         hour = intent.getIntExtra("ALARM_HOUR", 0); minute = intent.getIntExtra("ALARM_MINUTE", 0)
         alarmDescription = intent.getStringExtra("ALARM_DESC") ?: L.t("alarm_title")
         snoozeMinutes = intent.getIntExtra("SNOOZE_MINUTES", 5); daysOfWeek = intent.getIntExtra("DAYS_OF_WEEK", 0)
-        val toneUriString = intent.getStringExtra("ALARM_TONE")
-        toneUri = toneUriString
-        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(alarmId.hashCode())
+        toneUri = intent.getStringExtra("ALARM_TONE")
+        if (AlarmRing.activeId != alarmId) { finish(); return }   // звонок уже погашен — показывать нечего
         @Suppress("DEPRECATION")
         window.setFlags(
             WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
@@ -11070,55 +11152,17 @@ class AlarmAlertActivity : ComponentActivity() {
             @Suppress("DEPRECATION")
             val sl = pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE, "AlarmAlert::screen")
             sl.acquire(60_000L) } catch (e: Exception) { Log.w("AlarmAlert", "screen wake lock: ${e.message}") }
-        if (!AlarmSoundPlayer.isPlaying) AlarmSoundPlayer.start(this, toneUriString, AppSettings.isAlarmGradualVolume(this))
-        if (daysOfWeek == 0) {
-            val handler = Handler(mainLooper)
-            val runnable = Runnable {
-                if (!isFinishing) {
-                    disableAlarmInPrefs(this, alarmId)
-                    cancelAlarm(this, alarmId)
-                    AlarmSoundPlayer.stop()
-                    finish()
-                }
-            }
-            handler.postDelayed(runnable, 30000)
-            // Сохраняем handler и runnable для отмены в onDestroy()
-            autoDismissHandler = handler
-            autoDismissRunnable = runnable
-        }
+        if (!AlarmSoundPlayer.isPlaying) AlarmSoundPlayer.start(this, toneUri, AppSettings.isAlarmGradualVolume(this))
+        // «Назад» = отложить, а не свернуть неудаляемый звонок
+        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() { AlarmRing.snooze(this@AlarmAlertActivity, alarmId, alarmDescription, snoozeMinutes, daysOfWeek, toneUri) } })
         setContent { MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
             AdaptiveScaffold {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    LaunchedEffect(Unit) { AlarmRing.stopTick.collect { if (AlarmRing.activeId != alarmId) finish() } }
                     AlarmAlertScreen(hour = hour, minute = minute, description = alarmDescription,
-                        onDismiss = { dismissAlarm() }, onSnooze = { snoozeAlarm() }) } } } } }
-    private fun dismissAlarm() { AlarmSoundPlayer.stop()
-        cancelAlarm(this, alarmId)
-        if (daysOfWeek == 0) {
-            disableAlarmInPrefs(this, alarmId)
-        } else {
-            val p = getSharedPreferences("alarms", MODE_PRIVATE)
-            val next = calculateNextAlarmTime(p.getInt("${alarmId}_hour", 0), p.getInt("${alarmId}_minute", 0),
-                p.getInt("${alarmId}_days", 0), fromNow = true)
-            scheduleAlarmInternal(this, alarmId, next.first, next.second,
-                p.getString("${alarmId}_desc", "") ?: "", p.getString("${alarmId}_tone", null),
-                p.getInt("${alarmId}_days", 0), p.getInt("${alarmId}_snooze", 5))
-        }
-        finish() }
-    private fun snoozeAlarm() { AlarmSoundPlayer.stop()
-        val c = Calendar.getInstance().apply { add(Calendar.MINUTE, snoozeMinutes) }
-        cancelAlarm(this, alarmId)
-        scheduleAlarmInternal(this, alarmId, c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE),
-            alarmDescription, toneUri, daysOfWeek, snoozeMinutes, exactTimeMillis = c.timeInMillis)
-        finish() }
-    override fun onDestroy() {
-        AlarmSoundPlayer.stop()
-        autoDismissRunnable?.let { runnable ->
-            autoDismissHandler?.removeCallbacks(runnable)
-        }
-        autoDismissHandler = null
-        autoDismissRunnable = null
-        super.onDestroy()
-    }
+                        onDismiss = { AlarmRing.dismiss(this@AlarmAlertActivity, alarmId, daysOfWeek) },
+                        onSnooze = { AlarmRing.snooze(this@AlarmAlertActivity, alarmId, alarmDescription, snoozeMinutes, daysOfWeek, toneUri) }) } } } } }
     companion object {
         fun deleteAlarmFromPrefs(context: Context, alarmId: String) {
             val p = context.getSharedPreferences("alarms", Context.MODE_PRIVATE)
@@ -11139,20 +11183,20 @@ class AlarmAlertActivity : ComponentActivity() {
             am.cancel(pi); pi.cancel() }
         fun scheduleAlarmInternal(context: Context, alarmId: String, hour: Int, minute: Int,
                                   description: String, toneUri: String?, daysOfWeek: Int, snoozeMinutes: Int,
-                                  exactTimeMillis: Long? = null) {
+                                  exactTimeMillis: Long? = null, isSnooze: Boolean = false) {
             val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val i = Intent(context, AlarmReceiver::class.java).apply {
                 putExtra("ALARM_ID", alarmId); putExtra("ALARM_HOUR", hour); putExtra("ALARM_MINUTE", minute)
                 putExtra("ALARM_DESC", description); putExtra("SNOOZE_MINUTES", snoozeMinutes)
-                putExtra("DAYS_OF_WEEK", daysOfWeek); putExtra("ALARM_TONE", toneUri) }
+                putExtra("DAYS_OF_WEEK", daysOfWeek); putExtra("ALARM_TONE", toneUri)
+                putExtra("IS_SNOOZE", isSnooze) }
             val pi = PendingIntent.getBroadcast(context, alarmId.hashCode(), i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             val cal = Calendar.getInstance().apply {
                 set(Calendar.HOUR_OF_DAY, hour); set(Calendar.MINUTE, minute)
                 set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
                 if (timeInMillis <= System.currentTimeMillis()) add(Calendar.DAY_OF_YEAR, 1) }
             if (exactTimeMillis != null) { cal.timeInMillis = exactTimeMillis }
-            else if (daysOfWeek != 0) { val (nh, nm) = calculateNextAlarmTime(hour, minute, daysOfWeek, true)
-                cal.set(Calendar.HOUR_OF_DAY, nh); cal.set(Calendar.MINUTE, nm)
+            else if (daysOfWeek != 0) {
                 val dow = cal.get(Calendar.DAY_OF_WEEK)
                 if ((daysOfWeek and (1 shl ((dow + 5) % 7))) == 0) { var d = 1
                     while (d <= 7) { val nd = (dow + d - 1) % 7 + 1
@@ -11166,22 +11210,9 @@ class AlarmAlertActivity : ComponentActivity() {
                 else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pi)
             } else am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pi)
             } catch (_: SecurityException) { am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pi) } }
-        fun calculateNextAlarmTime(hour: Int, minute: Int, daysOfWeek: Int, fromNow: Boolean): Pair<Int, Int> {
-            if (daysOfWeek == 0) return Pair(hour, minute)
-            val cal = Calendar.getInstance().apply {
-                set(Calendar.HOUR_OF_DAY, hour); set(Calendar.MINUTE, minute)
-                set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
-                if (fromNow && timeInMillis <= System.currentTimeMillis()) add(Calendar.DAY_OF_YEAR, 1) }
-            val dow = cal.get(Calendar.DAY_OF_WEEK)
-            if ((daysOfWeek and (1 shl ((dow + 5) % 7))) == 0) { var d = 1
-                while (d <= 7) { val nd = (dow + d - 1) % 7 + 1
-                    if ((daysOfWeek and (1 shl ((nd + 5) % 7))) != 0) break
-                    d++ }
-                cal.add(Calendar.DAY_OF_YEAR, d.coerceAtMost(7)) }
-            return Pair(cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE))
-        }
     }
 }
+
 
 @Composable
 fun AlarmAlertScreen(hour: Int, minute: Int, description: String, onDismiss: () -> Unit, onSnooze: () -> Unit) {
@@ -14726,288 +14757,7 @@ fun ChatScreenSimple(
     }
 }
 
-// ==================== Widget: Countdown ====================
-class CountdownWidgetProvider : android.appwidget.AppWidgetProvider() {
 
-    companion object {
-
-        fun updateAll(context: Context) {
-            val mgr = android.appwidget.AppWidgetManager.getInstance(context)
-            val ids = mgr.getAppWidgetIds(
-                android.content.ComponentName(context, CountdownWidgetProvider::class.java))
-            ids.forEach { updateWidget(context, mgr, it) }
-        }
-
-        fun updateWidget(context: Context,
-                         mgr: android.appwidget.AppWidgetManager, id: Int) {
-            val rv = android.widget.RemoteViews(context.packageName, R.layout.countdown_widget)
-
-            // -- Локаль --
-            try {
-                val prefs = context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
-                L.lang = prefs.getString("language", "ru") ?: "ru"
-            } catch (_: Exception) {}
-
-            // -- Реальная доступная ширина с учётом padding root из layout --
-            val opts = mgr.getAppWidgetOptions(id)
-            val minW = opts.getInt(android.appwidget.AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH)
-            val rootPaddingDp = 4f
-            val availableWidthDp = (minW.toFloat() - rootPaddingDp * 2f)
-                .coerceAtLeast(40f)
-
-            val events = CountdownStorage.load(context)
-            val now = System.currentTimeMillis()
-
-            // -- Пустой случай --
-            if (events.isEmpty()) {
-                val emptyTitle = L.t("countdown_empty").take(30)
-                val emptyTime = "00\u00A0${L.t("widget_hours_short")}" +
-                        "\u00A0\u00A000\u00A0${L.t("widget_minutes_short")}" +
-                        "\u00A0\u00A000\u00A0${L.t("widget_seconds_short")}"
-
-                rv.setTextViewText(R.id.widget_title, emptyTitle)
-                rv.setTextViewTextSize(
-                    R.id.widget_title,
-                    android.util.TypedValue.COMPLEX_UNIT_SP,
-                    fitTextSizeSp(
-                        text = emptyTitle,
-                        availableWidthDp = availableWidthDp,
-                        context = context,
-                        maxSp = 22f,
-                        minSp = 10f
-                    )
-                )
-
-                rv.setTextViewText(R.id.widget_time, emptyTime)
-                rv.setTextViewTextSize(
-                    R.id.widget_time,
-                    android.util.TypedValue.COMPLEX_UNIT_SP,
-                    fitTextSizeSp(
-                        text = emptyTime,
-                        availableWidthDp = availableWidthDp,
-                        context = context,
-                        maxSp = 60f,
-                        minSp = 9f
-                    )
-                )
-
-                setClick(context, rv)
-                mgr.updateAppWidget(id, rv)
-                return
-            }
-
-            // -- Есть события --
-            val sorted = events.sortedBy { it.targetMoment }
-            val next = sorted.firstOrNull { it.targetMoment > now } ?: sorted.last()
-            val diff = next.targetMoment - now
-
-            val titleText = next.title.ifBlank { L.t("note_untitled") }
-            val timeText: String
-            if (diff <= 0L) {
-                timeText = L.t("countdown_passed")
-            } else {
-                timeText = formatCountdownWidgetText(diff, L.t("widget_days_short"))
-            }
-
-            // Название — свой диапазон шрифта (22..10)
-            rv.setTextViewText(R.id.widget_title, titleText)
-            rv.setTextViewTextSize(
-                R.id.widget_title,
-                android.util.TypedValue.COMPLEX_UNIT_SP,
-                fitTextSizeSp(
-                    text = titleText,
-                    availableWidthDp = availableWidthDp,
-                    context = context,
-                    maxSp = 22f,
-                    minSp = 10f
-                )
-            )
-
-            // Время — свой диапазон шрифта (60..9)
-            rv.setTextViewText(R.id.widget_time, timeText)
-            rv.setTextViewTextSize(
-                R.id.widget_time,
-                android.util.TypedValue.COMPLEX_UNIT_SP,
-                fitTextSizeSp(
-                    text = timeText,
-                    availableWidthDp = availableWidthDp,
-                    context = context,
-                    maxSp = 60f,
-                    minSp = 9f
-                )
-            )
-
-            setClick(context, rv)
-            mgr.updateAppWidget(id, rv)
-        }
-
-        /**
-         * Подбирает textSize (sp) так, чтобы текст влез в availableWidthDp.
-         * Измеряет реальную ширину строки через Paint.measureText при опорном
-         * размере 100px и линейно масштабирует.
-         */
-        private fun fitTextSizeSp(
-            text: String,
-            availableWidthDp: Float,
-            context: Context,
-            maxSp: Float = 60f,
-            minSp: Float = 9f
-        ): Float {
-            if (text.isEmpty()) return maxSp
-            val paint = android.graphics.Paint().apply {
-                isAntiAlias = true
-                typeface = android.graphics.Typeface.DEFAULT_BOLD
-                textSize = 100f
-            }
-            val widthAt100Px = paint.measureText(text)
-            if (widthAt100Px <= 0f) return maxSp
-            val dm = context.resources.displayMetrics
-            val availablePx = availableWidthDp * dm.density
-            val neededPx = 100f * (availablePx / widthAt100Px)
-            val neededSp = neededPx / dm.scaledDensity
-            return neededSp.coerceIn(minSp, maxSp)
-        }
-
-        private fun setClick(context: Context, rv: android.widget.RemoteViews) {
-            val open = Intent(context, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                putExtra(MainActivity.EXTRA_OPEN_COUNTDOWN, true)
-            }
-            val pi = PendingIntent.getActivity(context, 100, open,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-            rv.setOnClickPendingIntent(R.id.widget_root, pi)
-        }
-    }
-
-    override fun onAppWidgetOptionsChanged(
-        context: Context,
-        appWidgetManager: android.appwidget.AppWidgetManager,
-        appWidgetId: Int,
-        newOptions: android.os.Bundle
-    ) {
-        super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions)
-        updateWidget(context, appWidgetManager, appWidgetId)
-    }
-
-    override fun onUpdate(context: Context,
-                          appWidgetManager: android.appwidget.AppWidgetManager,
-                          appWidgetIds: IntArray) {
-        appWidgetIds.forEach { updateWidget(context, appWidgetManager, it) }
-    }
-
-    override fun onEnabled(context: Context) {
-        super.onEnabled(context)
-        CountdownWidgetService.start(context)
-    }
-
-    override fun onDisabled(context: Context) {
-        super.onDisabled(context)
-        CountdownWidgetService.stop(context)
-    }
-}
-
-// ==================== Widget: Foreground service ====================
-class CountdownWidgetService : Service() {
-    companion object {
-        private const val CHANNEL_ID = "countdown_widget_channel"
-        private const val NOTIFICATION_ID = 1001
-        private const val TICK_MS = 1_000L
-
-        fun start(context: Context) {
-            val i = Intent(context, CountdownWidgetService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(i)
-            } else {
-                context.startService(i)
-            }
-        }
-
-        fun stop(context: Context) {
-            context.stopService(Intent(context, CountdownWidgetService::class.java))
-        }
-    }
-
-    @Volatile private var scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var tickJob: Job? = null
-
-    override fun onTaskRemoved(rootIntent: Intent?) {
-        super.onTaskRemoved(rootIntent)
-        try { CountdownWidgetProvider.updateAll(applicationContext) } catch (_: Exception) {}
-        try {
-            val restart = Intent(applicationContext, CountdownWidgetService::class.java)
-            val flags = PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
-            val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
-                PendingIntent.getForegroundService(this, 2, restart, flags)
-            else PendingIntent.getService(this, 2, restart, flags)
-            val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-            val at = System.currentTimeMillis() + 1500L
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-            else am.set(AlarmManager.RTC_WAKEUP, at, pi)
-        } catch (_: Exception) {}
-    }
-
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onCreate() {
-        super.onCreate()
-        createChannel()
-        startForeground(NOTIFICATION_ID, buildNotification())
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (tickJob == null) {
-            tickJob = scope.launch {
-                while (isActive) {
-                    try { CountdownWidgetProvider.updateAll(applicationContext) }
-                    catch (_: Exception) {}
-                    delay(TICK_MS)
-                }
-            }
-        }
-        return START_STICKY
-    }
-
-    override fun onDestroy() {
-        tickJob?.cancel(); tickJob = null
-        scope.cancel()
-        super.onDestroy()
-    }
-
-    private fun createChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
-                nm.createNotificationChannel(
-                    NotificationChannel(CHANNEL_ID,
-                        L.t("widget_cd_channel"), NotificationManager.IMPORTANCE_MIN).apply {
-                        setShowBadge(false)
-                        description = L.t("widget_cd_channel_desc")
-                        setSound(null, null)
-                        enableVibration(false)
-                    })
-            }
-        }
-    }
-
-    private fun buildNotification(): android.app.Notification {
-        val pi = PendingIntent.getActivity(this, 200,
-            Intent(this, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                putExtra(MainActivity.EXTRA_OPEN_COUNTDOWN, true)
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(L.t("widget_cd_title"))
-            .setContentText(L.t("widget_cd_text"))
-            .setSmallIcon(android.R.drawable.ic_menu_today)
-            .setContentIntent(pi)
-            .setOngoing(true)
-            .setPriority(NotificationCompat.PRIORITY_MIN)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .build()
-    }
-}
 
 private fun formatCountdownWidgetText(diffMs: Long, daysWord: String): String {
     val diff = diffMs.coerceAtLeast(0L)
