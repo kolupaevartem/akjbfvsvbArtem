@@ -6421,11 +6421,15 @@ fun CalendarScreen() {
         var repeatMode by remember(ex) { mutableStateOf(ex?.repeatMode ?: 0) }
         var repeatN by remember(ex) { mutableStateOf(ex?.repeatN ?: 1) }
         val rem = remember(ex) { mutableStateListOf<Long>().apply { ex?.reminders?.let { addAll(it) } } }
+        val melodies = remember(ex) { mutableStateListOf<String?>().apply {
+            ex?.melodyUris?.let { addAll(it) }
+            while (size < rem.size) add(null) } }
         var melodyPickIdx by remember(ex) { mutableStateOf(-1) }
         val melodyPicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
-            if (r.resultCode == Activity.RESULT_OK && melodyPickIdx in melodies.indices) {
+            if (r.resultCode == Activity.RESULT_OK && melodyPickIdx >= 0) {
                 @Suppress("DEPRECATION")
                 val u = r.data?.getParcelableExtra<Uri>(RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+                while (melodies.size <= melodyPickIdx) melodies.add(null)
                 melodies[melodyPickIdx] = u?.toString() } }
 
         AlertDialog(
