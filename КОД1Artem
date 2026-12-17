@@ -6216,17 +6216,12 @@ class TimerForegroundService : Service() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(i)
             else context.startService(i) }
         fun stop(context: Context) { context.stopService(Intent(context, TimerForegroundService::class.java)) } }
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private var tickJob: Job? = null
-    @Volatile private var destroyed = false
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Режим берём из настроек: overtime_mode=true — время вышло (звук, вибрация, кнопки);
         // false — отсчёт идёт (тихое уведомление с остатком времени, звука нет)
         val ringing = getSharedPreferences("timer", Context.MODE_PRIVATE)
             .getBoolean("timer_overtime_mode", false)
-        tickJob?.cancel(); tickJob = null
-        destroyed = false
         val fsi = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(MainActivity.EXTRA_OPEN_TIMER, true) }
@@ -6243,7 +6238,7 @@ class TimerForegroundService : Service() {
                 .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(pi).setFullScreenIntent(pi, true)
                 .setPriority(NotificationCompat.PRIORITY_MAX).setCategory(NotificationCompat.CATEGORY_ALARM)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC).setOngoing(true).setAutoCancel(false)
-                .setSound(null).setVibrate(longArrayOf(0, 800, 400, 800, 400))
+                .setSound(null).setVibrate(longArrayOf(0, 800, 400, 800, 400)).setOnlyAlertOnce(true)
                 .addAction(0, L.t("timer_stop"), TimerControl.stopPi(this))
                 .addAction(0, "+5 " + L.t("timer_minutes"), TimerControl.add5Pi(this))
                 .build()
@@ -6256,36 +6251,27 @@ class TimerForegroundService : Service() {
                 if (nm.getNotificationChannel(RUN_CHANNEL_ID) == null) nm.createNotificationChannel(
                     NotificationChannel(RUN_CHANNEL_ID, L.t("timer_channel"), NotificationManager.IMPORTANCE_LOW).apply {
                         setSound(null, null); setShowBadge(false) }) }
+            // Остаток времени показывает системный хронометр: уведомление не перерисовывается
+            // каждую секунду, нажатия кнопок не теряются, батарея не тратится.
             startForeground(NOTIFICATION_ID, buildRunningNotif())
-            // обновляем остаток времени в уведомлении каждую секунду
-            tickJob = scope.launch {
-                while (isActive && !destroyed) {
-                    delay(1000L)
-                    val p = getSharedPreferences("timer", Context.MODE_PRIVATE)
-                    if (destroyed || p.getBoolean("timer_overtime_mode", false)) break
-                    nm.notify(NOTIFICATION_ID, buildRunningNotif())
-                } }
         }
         return START_NOT_STICKY }
     private fun buildRunningNotif(): android.app.Notification {
-        val rem = (getSharedPreferences("timer", Context.MODE_PRIVATE)
-            .getLong("timer_end_ms", 0) - System.currentTimeMillis()).coerceAtLeast(0)
-        val txt = if (rem > 0) String.format(Locale.US, "%d:%02d:%02d",
-            rem / 3_600_000, (rem % 3_600_000) / 60_000, (rem % 60_000) / 1000)
-        else L.t("widget_cd_title")
+        val end = getSharedPreferences("timer", Context.MODE_PRIVATE).getLong("timer_end_ms", 0)
         val open = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(MainActivity.EXTRA_OPEN_TIMER, true) }
         val pi = PendingIntent.getActivity(this, 1002, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this, RUN_CHANNEL_ID)
-            .setContentTitle(L.t("widget_cd_title")).setContentText(txt)
+            .setContentTitle(L.t("widget_cd_title"))
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(pi)
             .setPriority(NotificationCompat.PRIORITY_LOW).setOngoing(true).setAutoCancel(false)
-            .setSound(null)
+            .setOnlyAlertOnce(true).setSound(null)
+            .setShowWhen(true).setWhen(end)
+            .setUsesChronometer(true).setChronometerCountDown(true)
             .addAction(0, L.t("timer_stop"), TimerControl.stopPi(this))
             .build() }
     override fun onDestroy() {
-        destroyed = true; tickJob?.cancel(); scope.cancel()
         NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID)
         TimerSoundPlayer.stop(); super.onDestroy() } }
 
@@ -9801,30 +9787,25 @@ fun TimerScreen() {
                 .putLong("timer_finished_at", e).apply(); overtime = true; overtimeMs = now - e; TimerForegroundService.start(context) }
             pRem > 0 -> { paused = true; rem = pRem; update(pRem) } } }
     LaunchedEffect(running) {
-        var lastSignalAt = 0L
         while (running) {
-            val e = prefs.getLong("timer_end_ms", 0); val r = (e - System.currentTimeMillis()).coerceAtLeast(0)
+            val e = prefs.getLong("timer_end_ms", 0)
+            if (e <= 0L) { running = false; paused = false; break }  // остановлен извне: СТОП из уведомления, очистка данных
+            val r = (e - System.currentTimeMillis()).coerceAtLeast(0)
             rem = r; update(r)
             if (r <= 0) { prefs.edit().putLong("timer_end_ms", 0).putLong("timer_paused_remaining_ms", 0)
                 .putBoolean("timer_overtime_mode", true).putLong("timer_finished_at", System.currentTimeMillis()).apply()
                 TimerScheduler.cancel(context); running = false; overtime = true; overtimeMs = 0
                 TimerForegroundService.start(context); break }
-            // вибросигнал в последнюю минуту (каждые 10 секунд)
-            if (r in 1..60_000L) {
-                val now = System.currentTimeMillis()
-                if (now - lastSignalAt >= 10_000L) {
-                    val vb = context.getSystemService(Context.VIBRATOR_SERVICE) as? android.os.Vibrator
-                    if (vb != null) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
-                            vb.vibrate(android.os.VibrationEffect.createOneShot(200, android.os.VibrationEffect.DEFAULT_AMPLITUDE))
-                        else
-                            @Suppress("DEPRECATION") vb.vibrate(200)
-                    }
-                    lastSignalAt = now
-                }
-            }
             delay(200) } }
-    LaunchedEffect(overtime) { while (overtime) { val fin = prefs.getLong("timer_finished_at", System.currentTimeMillis())
+    LaunchedEffect(overtime) { while (overtime) {
+        val fin = prefs.getLong("timer_finished_at", 0)
+        if (!prefs.getBoolean("timer_overtime_mode", false) || fin <= 0L) {
+            // извне нажали СТОП или «+5 мин» — синхронизируем экран с настройками
+            overtime = false; overtimeMs = 0
+            val e2 = prefs.getLong("timer_end_ms", 0)
+            if (e2 > System.currentTimeMillis()) { running = true; total = prefs.getLong("timer_total_ms", total) }
+            else { total = 0L; rem = 0L; h = 0; m = 0; s = 0 }
+            break }
         overtimeMs = (System.currentTimeMillis() - fin).coerceAtLeast(0); delay(200) } }
     fun start() { val d = (h * 3600L + m * 60L + s) * 1000L; if (d <= 0) return
         prefs.edit().putLong("timer_end_ms", System.currentTimeMillis() + d).putLong("timer_paused_remaining_ms", 0)
