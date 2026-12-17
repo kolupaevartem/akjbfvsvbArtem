@@ -736,6 +736,18 @@ private fun openAttachment(context: Context, path: String) {
 }
 private fun looksLikeAddress(s: String?): Boolean =
     !s.isNullOrBlank() && s.contains(":") && s.matches(Regex("^[0-9a-fA-F:]+$"))
+/** Нормализует P2P-MAC: гасит locally-administered бит (0x02) первого октета.
+ *  Одно устройство приходит в список двумя MAC, отличающимися только этим битом
+ *  (постоянный P2P-MAC и MAC владельца группы) — нормализация их склеивает. */
+private fun normMac(s: String?): String {
+    val m = s?.trim()?.lowercase() ?: return ""
+    val parts = m.split(":")
+    if (parts.size != 6) return m
+    val b0 = parts[0].toIntOrNull(16) ?: return m
+    val fixed = parts.toMutableList()
+    fixed[0] = String.format(Locale.US, "%02x", b0 and 0xFD)
+    return fixed.joinToString(":")
+}
 private fun isPlaceholderAddress(s: String?): Boolean =
     s.isNullOrBlank() || s == "02:00:00:00:00:00" || s.startsWith("00:00:00")
 
@@ -1045,6 +1057,7 @@ object L {
             "timer" to "Таймер", "timer_sound" to "Звук завершения таймера",
             "timer_hours" to "Часов", "timer_minutes" to "Минут", "timer_seconds" to "Секунд",
             "timer_time_up" to "Время вышло!", "timer_stop" to "СТОП",
+            "notif_resume" to "Продолжить",
             "timer_notif_text" to "Время вышло! Нажмите СТОП в приложении",
             "timer_channel" to "Таймер",
             "sw_days" to "Дней", "sw_hours" to "Часов", "sw_minutes" to "Минут",
@@ -1459,6 +1472,7 @@ object L {
             "timer" to "Timer", "timer_sound" to "Timer completion sound",
             "timer_hours" to "Hours", "timer_minutes" to "Minutes", "timer_seconds" to "Seconds",
             "timer_time_up" to "Time is up!", "timer_stop" to "STOP",
+            "notif_resume" to "Resume",
             "timer_notif_text" to "Time is up! Press STOP in the app",
             "timer_channel" to "Timer",
             "sw_days" to "Days", "sw_hours" to "Hours", "sw_minutes" to "Minutes",
@@ -1873,6 +1887,7 @@ object L {
             "timer" to "Таймер", "timer_sound" to "Гук завяршэння таймера",
             "timer_hours" to "Гадзін", "timer_minutes" to "Хвілін", "timer_seconds" to "Секунд",
             "timer_time_up" to "Час выйшаў!", "timer_stop" to "СТОП",
+            "notif_resume" to "Працягнуць",
             "timer_notif_text" to "Час выйшаў! Націсніце СТОП у праграме",
             "timer_channel" to "Таймер",
             "sw_days" to "Дзён", "sw_hours" to "Гадзін", "sw_minutes" to "Хвілін",
@@ -2287,6 +2302,7 @@ object L {
             "timer" to "Таймер", "timer_sound" to "Звук завершення таймера",
             "timer_hours" to "Годин", "timer_minutes" to "Хвилин", "timer_seconds" to "Секунд",
             "timer_time_up" to "Час вийшов!", "timer_stop" to "СТОП",
+            "notif_resume" to "Продовжити",
             "timer_notif_text" to "Час вийшов! Натисніть СТОП у додатку",
             "timer_channel" to "Таймер",
             "sw_days" to "Днів", "sw_hours" to "Годин", "sw_minutes" to "Хвилин",
@@ -2701,6 +2717,7 @@ object L {
             "timer" to "Таймер", "timer_sound" to "Таймер аяқталу дыбысы",
             "timer_hours" to "Сағат", "timer_minutes" to "Минут", "timer_seconds" to "Секунд",
             "timer_time_up" to "Уақыт бітті!", "timer_stop" to "ТОҚТАТУ",
+            "notif_resume" to "Жалғастыру",
             "timer_notif_text" to "Уақыт бітті! Қолданбада ТОҚТАТУ түймесін басыңыз",
             "timer_channel" to "Таймер",
             "sw_days" to "Күн", "sw_hours" to "Сағат", "sw_minutes" to "Минут",
@@ -3115,6 +3132,7 @@ object L {
             "timer" to "Taymer", "timer_sound" to "Taymer tugash ovozi",
             "timer_hours" to "Soat", "timer_minutes" to "Daqiqa", "timer_seconds" to "Soniya",
             "timer_time_up" to "Vaqt tugadi!", "timer_stop" to "TO'XTATISH",
+            "notif_resume" to "Davom etish",
             "timer_notif_text" to "Vaqt tugadi! Ilovada TO'XTATISH ni bosing",
             "timer_channel" to "Taymer",
             "sw_days" to "Kun", "sw_hours" to "Soat", "sw_minutes" to "Daqiqa",
@@ -6315,6 +6333,7 @@ class TimerForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var tickJob: Job? = null
     private var swTickJob: Job? = null
+    private var watchdogJob: Job? = null
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -6324,12 +6343,12 @@ class TimerForegroundService : Service() {
         when (mode) {
             MODE_TIMER_GONE -> {
                 nm.cancel(NOTIFICATION_ID); tickJob?.cancel(); tickJob = null
-                if (isSwActive()) { ensureSwChannel(nm); startForeground(SW_NOTIFICATION_ID, buildSwNotif()); startSwTick(nm) }
-                else stopSelf()
+                if (isSwActive()) { ensureSwChannel(nm); startForeground(SW_NOTIFICATION_ID, buildSwNotif()); startSwTick(nm); startWatchdog() }
+                else { stopWatchdog(); stopSelf() }
                 return START_STICKY }
             MODE_SW_GONE -> {
                 nm.cancel(SW_NOTIFICATION_ID); swTickJob?.cancel(); swTickJob = null
-                if (isTimerActive()) showTimerNotif(nm) else stopSelf()
+                if (isTimerActive()) { showTimerNotif(nm); startWatchdog() } else { stopWatchdog(); stopSelf() }
                 return START_STICKY }
             MODE_SW -> {
                 ensureSwChannel(nm)
@@ -6337,33 +6356,52 @@ class TimerForegroundService : Service() {
                 if (isTimerActive()) nm.notify(SW_NOTIFICATION_ID, buildSwNotif())
                 else startForeground(SW_NOTIFICATION_ID, buildSwNotif())
                 startSwTick(nm)
+                startWatchdog()
                 return START_STICKY } }
         showTimerNotif(nm)
+        startWatchdog()
         return START_STICKY }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         // Свайп из недавних на Transsion убивает процесс вместе с сервисом.
-        // Рестарт ТОЛЬКО точным будильником: неточный не даёт права поднять
-        // foreground-сервис из фона (Android 12+) — поэтому раньше не возвращалось.
-        if (isTimerActive() || isSwActive()) {
-            try {
-                val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-                val at = System.currentTimeMillis() + 1500L
-                val pi = TimerControl.rebuildPi(applicationContext)
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms())
-                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-                else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-            } catch (_: Exception) {} } }
+        // Рестарт точным будильником; без разрешения на точные — setAlarmClock
+        // (он всегда точный и даёт право поднять foreground-сервис из фона).
+        if (isTimerActive() || isSwActive()) armRebuildAlarm(1500L) }
+
+    private fun armRebuildAlarm(afterMs: Long) {
+        try {
+            val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val at = System.currentTimeMillis() + afterMs
+            val pi = TimerControl.rebuildPi(applicationContext)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms())
+                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+            else am.setAlarmClock(AlarmManager.AlarmClockInfo(at, pi), pi)
+        } catch (_: Exception) {} }
+
+    /** Сторож: пока таймер/секундомер активен, каждые 15 с перевзводим будильник
+     *  восстановления. Если процесс убьют внезапно, БЕЗ колбэка onTaskRemoved
+     *  (Transsion так умеет), уже заведённый будильник всё равно сработает
+     *  и вернёт уведомления. */
+    private fun startWatchdog() {
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch {
+            while (isActive) { armRebuildAlarm(30_000L); delay(15_000L) } } }
+
+    private fun stopWatchdog() {
+        watchdogJob?.cancel(); watchdogJob = null
+        try { (getSystemService(Context.ALARM_SERVICE) as AlarmManager)
+            .cancel(TimerControl.rebuildPi(applicationContext)) } catch (_: Exception) {} }
 
     private fun rebuildFromPrefs(nm: NotificationManager) {
         val timerActive = isTimerActive(); val swActive = isSwActive()
         when {
             timerActive && swActive -> { showTimerNotif(nm); ensureSwChannel(nm)
-                nm.notify(SW_NOTIFICATION_ID, buildSwNotif()); startSwTick(nm) }
-            timerActive -> showTimerNotif(nm)
-            swActive -> { ensureSwChannel(nm); startForeground(SW_NOTIFICATION_ID, buildSwNotif()); startSwTick(nm) }
+                nm.notify(SW_NOTIFICATION_ID, buildSwNotif()); startSwTick(nm); startWatchdog() }
+            timerActive -> { showTimerNotif(nm); startWatchdog() }
+            swActive -> { ensureSwChannel(nm); startForeground(SW_NOTIFICATION_ID, buildSwNotif()); startSwTick(nm); startWatchdog() }
             else -> {
+                stopWatchdog()
                 ensureSwChannel(nm)
                 try { startForeground(SW_NOTIFICATION_ID, NotificationCompat.Builder(this, SW_CHANNEL_ID)
                     .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).build()) } catch (_: Exception) {}
@@ -6486,7 +6524,7 @@ class TimerForegroundService : Service() {
         return b.build() }
 
     override fun onDestroy() {
-        tickJob?.cancel(); swTickJob?.cancel(); scope.cancel()
+        tickJob?.cancel(); swTickJob?.cancel(); watchdogJob?.cancel(); scope.cancel()
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(NOTIFICATION_ID); nm.cancel(SW_NOTIFICATION_ID)
         TimerSoundPlayer.stop(); super.onDestroy() } }@Composable
@@ -11742,26 +11780,17 @@ class WiFiDirectManager(private val context: Context) {
     private val peerListListener = WifiP2pManager.PeerListListener { pl ->
         val raw = pl.deviceList.toList()
         // Одно устройство часто приходит дважды: по постоянному P2P-MAC и по MAC
-        // владельца группы. В списке это «модель + Подключиться» (фантом, крутит
-        // reconnect) и «имя + Чат». Склеиваем дубли при признаке одного устройства.
+        // владельца группы — они отличаются лишь locally-administered битом (0x02)
+        // первого октета. Имена у дублей РАЗНЫЕ (модель у фантома, своё имя у
+        // живого), поэтому склейка по имени не работала. Ключ — нормализованный MAC.
         val connMac = _connectedPeerMac.value
         val lastAddr = ChatStorage.loadLastDevice(context)
         val groups = LinkedHashMap<String, MutableList<WifiP2pDevice>>()
-        for (d in raw) {
-            val nm = d.deviceName?.takeIf {
-                it.isNotBlank() && !looksLikeAddress(it) &&
-                        it != L.t("phone_word") && it != L.t("peer_word")
-            }
-            val key = nm ?: ("\u0000" + d.deviceAddress)   // без внятного имени не склеиваем
-            groups.getOrPut(key) { mutableListOf() }.add(d)
-        }
-        val newList = groups.values.flatMap { group ->
-            if (group.size == 1) group
-            else {
-                val primary = group.find { connMac != null && it.deviceAddress == connMac }
-                    ?: group.find { lastAddr != null && it.deviceAddress == lastAddr }
-                if (primary != null) listOf(primary) else group   // нет признака — не теряем устройство
-            }
+        for (d in raw) groups.getOrPut(normMac(d.deviceAddress)) { mutableListOf() }.add(d)
+        val newList = groups.values.map { group ->
+            group.find { connMac != null && it.deviceAddress == connMac }
+                ?: group.find { lastAddr != null && it.deviceAddress == lastAddr }
+                ?: group.first()
         }
         // Не затираем непустой список пустым — это бывает временный «пустой» снапшот,
         // особенно когда собеседник сделал removeGroup. Иначе весь UI моргает.
@@ -12927,9 +12956,10 @@ fun BackupCommunicationScreen() {
                     }
                     val dn = customName ?: bestDeviceName(d)
 
-                    val isPeerConnected = socketsReady && (connectedPeerMac == d.deviceAddress ||
+                    val macMatch = !connectedPeerMac.isNullOrBlank() && normMac(connectedPeerMac) == normMac(d.deviceAddress)
+                    val isPeerConnected = socketsReady && (macMatch ||
                             (existingContact?.deviceId?.isNotBlank() == true && existingContact.deviceId == connectedPeerUuid))
-                    val isConnecting = activeTargetMac == d.deviceAddress && !isPeerConnected && !gaveUp
+                    val isConnecting = !activeTargetMac.isNullOrBlank() && normMac(activeTargetMac) == normMac(d.deviceAddress) && !isPeerConnected && !gaveUp
 
 
                     Card(
