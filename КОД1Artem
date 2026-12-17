@@ -6208,26 +6208,60 @@ class AlarmForegroundService : Service() {
 
 class TimerForegroundService : Service() {
     companion object {
-        private const val CHANNEL_ID = "timer_channel"          // время вышло — звенит
-        private const val RUN_CHANNEL_ID = "timer_run_channel"  // идёт отсчёт — тихий
+        private const val CHANNEL_ID = "timer_channel"            // время вышло — звенит
+        private const val RUN_CHANNEL_ID = "timer_run_channel_v2" // идёт отсчёт — тихий (v2: старый LOW-канал система прятала)
+        private const val SW_CHANNEL_ID = "stopwatch_channel"     // секундомер
         private const val NOTIFICATION_ID = 1002
-        fun start(context: Context) {
+        private const val SW_NOTIFICATION_ID = 1003
+        private const val MODE_SW = "sw"
+        private const val MODE_TIMER_GONE = "timer_gone"
+        private const val MODE_SW_GONE = "sw_gone"
+        fun start(context: Context) = send(context, null)
+        fun startSw(context: Context) = send(context, MODE_SW)
+        fun stop(context: Context) = send(context, MODE_TIMER_GONE)
+        fun stopSw(context: Context) = send(context, MODE_SW_GONE)
+        private fun send(context: Context, mode: String?) {
             val i = Intent(context, TimerForegroundService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(i)
-            else context.startService(i) }
-        fun stop(context: Context) { context.stopService(Intent(context, TimerForegroundService::class.java)) } }
+            if (mode != null) i.putExtra("mode", mode)
+            try {
+                val needFg = mode == null || mode == MODE_SW
+                if (needFg && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(i)
+                else context.startService(i)
+            } catch (e: Exception) { Log.w("TimerFG", "send($mode): ${e.message}") } } }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var tickJob: Job? = null
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // Режим берём из настроек: overtime_mode=true — время вышло (звук, вибрация, кнопки);
-        // false — отсчёт идёт (тихое уведомление с остатком времени, звука нет)
-        val ringing = getSharedPreferences("timer", Context.MODE_PRIVATE)
-            .getBoolean("timer_overtime_mode", false)
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        when (intent?.getStringExtra("mode")) {
+            MODE_TIMER_GONE -> {
+                nm.cancel(NOTIFICATION_ID); tickJob?.cancel(); tickJob = null
+                if (isSwRunning()) { ensureSwChannel(nm); startForeground(SW_NOTIFICATION_ID, buildSwNotif()) }
+                else stopSelf()
+                return START_NOT_STICKY }
+            MODE_SW_GONE -> {
+                nm.cancel(SW_NOTIFICATION_ID)
+                if (isTimerActive()) showTimerNotif(nm) else stopSelf()
+                return START_NOT_STICKY }
+            MODE_SW -> { ensureSwChannel(nm); startForeground(SW_NOTIFICATION_ID, buildSwNotif()); return START_NOT_STICKY } }
+        showTimerNotif(nm)
+        return START_NOT_STICKY }
+
+    private fun isTimerActive(): Boolean {
+        val p = getSharedPreferences("timer", Context.MODE_PRIVATE)
+        return p.getBoolean("timer_overtime_mode", false) ||
+                p.getLong("timer_end_ms", 0) > System.currentTimeMillis() }
+    private fun isSwRunning(): Boolean =
+        getSharedPreferences("stopwatch", Context.MODE_PRIVATE).getLong("sw_last_start_ms", 0) > 0
+
+    private fun showTimerNotif(nm: NotificationManager) {
+        val ringing = getSharedPreferences("timer", Context.MODE_PRIVATE).getBoolean("timer_overtime_mode", false)
         val fsi = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(MainActivity.EXTRA_OPEN_TIMER, true) }
         val pi = PendingIntent.getActivity(this, 1002, fsi, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (ringing) {
+            tickJob?.cancel(); tickJob = null
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 nm.createNotificationChannel(
                     NotificationChannel(CHANNEL_ID, L.t("timer_channel"), NotificationManager.IMPORTANCE_HIGH).apply {
@@ -6249,32 +6283,66 @@ class TimerForegroundService : Service() {
             TimerSoundPlayer.stop()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 if (nm.getNotificationChannel(RUN_CHANNEL_ID) == null) nm.createNotificationChannel(
-                    NotificationChannel(RUN_CHANNEL_ID, L.t("timer_channel"), NotificationManager.IMPORTANCE_LOW).apply {
-                        setSound(null, null); setShowBadge(false) }) }
-            // Остаток времени показывает системный хронометр: уведомление не перерисовывается
-            // каждую секунду, нажатия кнопок не теряются, батарея не тратится.
+                    NotificationChannel(RUN_CHANNEL_ID, L.t("timer_channel"), NotificationManager.IMPORTANCE_DEFAULT).apply {
+                        enableVibration(false); setSound(null, null); setShowBadge(false) }) }
             startForeground(NOTIFICATION_ID, buildRunningNotif())
-        }
-        return START_NOT_STICKY }
+            tickJob?.cancel()
+            tickJob = scope.launch {
+                while (isActive) {
+                    delay(1000L)
+                    val p = getSharedPreferences("timer", Context.MODE_PRIVATE)
+                    if (p.getBoolean("timer_overtime_mode", false) ||
+                        p.getLong("timer_end_ms", 0) <= System.currentTimeMillis()) break
+                    try { nm.notify(NOTIFICATION_ID, buildRunningNotif()) } catch (_: Exception) { break } } }
+        } }
+
     private fun buildRunningNotif(): android.app.Notification {
-        val end = getSharedPreferences("timer", Context.MODE_PRIVATE).getLong("timer_end_ms", 0)
+        val rem = (getSharedPreferences("timer", Context.MODE_PRIVATE)
+            .getLong("timer_end_ms", 0) - System.currentTimeMillis()).coerceAtLeast(0)
+        val txt = String.format(Locale.US, "%d:%02d:%02d",
+            rem / 3_600_000, (rem % 3_600_000) / 60_000, (rem % 60_000) / 1000)
         val open = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(MainActivity.EXTRA_OPEN_TIMER, true) }
         val pi = PendingIntent.getActivity(this, 1002, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this, RUN_CHANNEL_ID)
-            .setContentTitle(L.t("widget_cd_title"))
+            .setContentTitle(L.t("widget_cd_title")).setContentText(txt)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(pi)
-            .setPriority(NotificationCompat.PRIORITY_LOW).setOngoing(true).setAutoCancel(false)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT).setOngoing(true).setAutoCancel(false)
             .setOnlyAlertOnce(true).setSound(null)
-            .setShowWhen(true).setWhen(end)
-            .setUsesChronometer(true).setChronometerCountDown(true)
             .addAction(0, L.t("timer_stop"), TimerControl.stopPi(this))
             .build() }
-    override fun onDestroy() {
-        NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID)
-        TimerSoundPlayer.stop(); super.onDestroy() } }
 
+    private fun ensureSwChannel(nm: NotificationManager) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (nm.getNotificationChannel(SW_CHANNEL_ID) == null) nm.createNotificationChannel(
+                NotificationChannel(SW_CHANNEL_ID, L.t("time_tab_stopwatch"), NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    enableVibration(false); setSound(null, null); setShowBadge(false) }) } }
+
+    private fun buildSwNotif(): android.app.Notification {
+        val p = getSharedPreferences("stopwatch", Context.MODE_PRIVATE)
+        val accum = p.getLong("sw_accumulated_ms", 0L)
+        val st = p.getLong("sw_last_start_ms", 0L)
+        val base = if (st > 0) st - accum else System.currentTimeMillis() - accum
+        val open = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra(MainActivity.EXTRA_OPEN_STOPWATCH, true) }
+        val pi = PendingIntent.getActivity(this, 1003, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        return NotificationCompat.Builder(this, SW_CHANNEL_ID)
+            .setContentTitle(L.t("time_tab_stopwatch"))
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(pi)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT).setOngoing(true).setAutoCancel(false)
+            .setOnlyAlertOnce(true).setSound(null)
+            .setShowWhen(true).setWhen(base)
+            .setUsesChronometer(true)
+            .addAction(0, L.t("timer_stop"), TimerControl.swStopPi(this))
+            .build() }
+
+    override fun onDestroy() {
+        tickJob?.cancel(); scope.cancel()
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(NOTIFICATION_ID); nm.cancel(SW_NOTIFICATION_ID)
+        TimerSoundPlayer.stop(); super.onDestroy() } }
 
 @Composable
 fun CalendarScreen() {
@@ -7242,7 +7310,9 @@ class MainActivity : ComponentActivity() {
         @Volatile var isForeground: Boolean = false
         val pendingChatFlow = MutableStateFlow<String?>(null)
         val pendingTimerFlow = MutableStateFlow(false)
-        val pendingCountdownFlow = MutableStateFlow(false) }
+        val pendingCountdownFlow = MutableStateFlow(false)
+        const val EXTRA_OPEN_STOPWATCH = "open_stopwatch"
+        val pendingStopwatchFlow = MutableStateFlow(false) }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -7259,6 +7329,7 @@ class MainActivity : ComponentActivity() {
         }
         intent?.getBooleanExtra(EXTRA_OPEN_TIMER, false)?.let { if (it) pendingTimerFlow.value = true }
         intent?.getBooleanExtra(EXTRA_OPEN_COUNTDOWN, false)?.let { if (it) pendingCountdownFlow.value = true }
+        intent?.getBooleanExtra(EXTRA_OPEN_STOPWATCH, false)?.let { if (it) pendingStopwatchFlow.value = true }
         if (intent?.getBooleanExtra(EXTRA_OPEN_CALENDAR, false) == true) pendingCalendarFlow.value = true
         requestRuntimePermissions()
         requestIgnoreBatteryOptimizationsIfNeeded()
@@ -7373,6 +7444,7 @@ class MainActivity : ComponentActivity() {
         }
         if (intent.getBooleanExtra(EXTRA_OPEN_TIMER, false)) pendingTimerFlow.value = true
         if (intent.getBooleanExtra(EXTRA_OPEN_COUNTDOWN, false)) pendingCountdownFlow.value = true
+        if (intent.getBooleanExtra(EXTRA_OPEN_STOPWATCH, false)) pendingStopwatchFlow.value = true
         if (intent.getBooleanExtra(EXTRA_OPEN_CALENDAR, false)) pendingCalendarFlow.value = true
         handleTimerOvertimeIntent() }
 
@@ -8858,7 +8930,7 @@ fun NoteCard(note: Note, onEdit: () -> Unit, onDelete: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(note.title.ifBlank { L.t("note_untitled") },
-                    fontSize = 18.sp, maxLines = 1)
+                    fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                 Spacer(Modifier.height(4.dp))
                 Text(note.content.take(100), fontSize = 14.sp, maxLines = 2,
                     color = Color.Gray)
@@ -9348,7 +9420,8 @@ fun RangefinderScreen() {
         if (res != null) {
             if (mode == 0) Text(L.f("range_result_dist", "%.1f".format(res)), fontSize = 24.sp)
             else Text(L.f("range_result_height", "%.2f".format(res)), fontSize = 24.sp)
-        } else Text(L.t("range_enter"), fontSize = 18.sp, color = MaterialTheme.colorScheme.error)
+        } else Text(L.t("range_enter"), fontSize = 18.sp, color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
         Spacer(Modifier.height(16.dp))
 
         // -- Раскрывающийся блок «Метод тысячной» --
@@ -9443,10 +9516,17 @@ fun TimeScreen() {
         L.t("time_tab_stopwatch"), L.t("time_tab_countdown"))
     val pendingTimer by MainActivity.pendingTimerFlow.collectAsState()
     val pendingCountdown by MainActivity.pendingCountdownFlow.collectAsState()
+    val pendingStopwatch by MainActivity.pendingStopwatchFlow.collectAsState()
     LaunchedEffect(pendingCountdown) {
         if (pendingCountdown) {
             tab = 3                // под-вкладка «Отсчёт»
             MainActivity.pendingCountdownFlow.value = false
+        }
+    }
+    LaunchedEffect(pendingStopwatch) {
+        if (pendingStopwatch) {
+            tab = 2                // под-вкладка «Секундомер»
+            MainActivity.pendingStopwatchFlow.value = false
         }
     }
     LaunchedEffect(pendingTimer) {
@@ -9715,24 +9795,33 @@ object TimerScheduler {
 
 object TimerControl {
     const val ACTION_STOP = "com.example.universalforchp.TIMER_STOP"
+    const val ACTION_ADD5 = "com.example.universalforchp.TIMER_ADD5"
+    const val ACTION_SW_STOP = "com.example.universalforchp.SW_STOP"
     fun stopPi(c: Context): PendingIntent = PendingIntent.getBroadcast(c, 4243,
         Intent(c, TimerReceiver::class.java).setAction(ACTION_STOP),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-    const val ACTION_ADD5 = "com.example.universalforchp.TIMER_ADD5"
     fun add5Pi(c: Context): PendingIntent = PendingIntent.getBroadcast(c, 4244,
         Intent(c, TimerReceiver::class.java).setAction(ACTION_ADD5),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    fun swStopPi(c: Context): PendingIntent = PendingIntent.getBroadcast(c, 4245,
+        Intent(c, TimerReceiver::class.java).setAction(ACTION_SW_STOP),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    fun swPause(c: Context) {
+        val p = c.getSharedPreferences("stopwatch", Context.MODE_PRIVATE)
+        val a = p.getLong("sw_accumulated_ms", 0); val st = p.getLong("sw_last_start_ms", 0)
+        if (st > 0) p.edit().putLong("sw_accumulated_ms", a + (System.currentTimeMillis() - st))
+            .putLong("sw_last_start_ms", 0).apply()
+        TimerForegroundService.stopSw(c) }
     fun stopAll(c: Context) {
         TimerScheduler.cancel(c); TimerSoundPlayer.stop(); TimerForegroundService.stop(c)
-        (c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(1002)
         c.getSharedPreferences("timer", Context.MODE_PRIVATE).edit()
             .putLong("timer_end_ms", 0).putLong("timer_paused_remaining_ms", 0).putLong("timer_total_ms", 0)
             .putBoolean("timer_overtime_mode", false).putLong("timer_finished_at", 0).apply()
         MainActivity.pendingTimerFlow.value = false } }
-
 class TimerReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == TimerControl.ACTION_STOP) { TimerControl.stopAll(context); return }
+        if (intent.action == TimerControl.ACTION_SW_STOP) { TimerControl.swPause(context); return }
         if (intent.action == TimerControl.ACTION_ADD5) {
             val p = context.getSharedPreferences("timer", Context.MODE_PRIVATE)
             val newEnd = System.currentTimeMillis() + 5 * 60_000L
@@ -9757,8 +9846,10 @@ class BootReceiver : BroadcastReceiver() {
         val a = intent.action ?: return
         if (a != Intent.ACTION_BOOT_COMPLETED && a != "android.intent.action.QUICKBOOT_POWERON" && a != Intent.ACTION_LOCKED_BOOT_COMPLETED) return
         val p = context.getSharedPreferences("timer", Context.MODE_PRIVATE); val e = p.getLong("timer_end_ms", 0)
-        if (e > System.currentTimeMillis()) TimerScheduler.schedule(context, e - System.currentTimeMillis())
+        if (e > System.currentTimeMillis()) { TimerScheduler.schedule(context, e - System.currentTimeMillis()); TimerForegroundService.start(context) }
         else if (e > 0) p.edit().putLong("timer_end_ms", 0).putBoolean("timer_overtime_mode", true).putLong("timer_finished_at", e).apply()
+        if (context.getSharedPreferences("stopwatch", Context.MODE_PRIVATE).getLong("sw_last_start_ms", 0) > 0)
+            TimerForegroundService.startSw(context)
         try { val ap = context.getSharedPreferences("alarms", Context.MODE_PRIVATE); val ids = ap.getString("alarm_ids", "") ?: ""
             if (ids.isNotBlank()) ids.split(",").forEach { id -> if (id.isBlank() || !ap.getBoolean("${id}_enabled", true)) return@forEach
                 AlarmAlertActivity.scheduleAlarmInternal(context, id, ap.getInt("${id}_hour", 0), ap.getInt("${id}_minute", 0),
@@ -9782,7 +9873,7 @@ fun TimerScreen() {
         total = prefs.getLong("timer_total_ms", 0L); val now = System.currentTimeMillis()
         when { ov && fin > 0 -> { overtime = true; overtimeMs = now - fin
             if (!TimerSoundPlayer.isPlaying) TimerSoundPlayer.start(context, AppSettings.getTimerSoundUri(context)) }
-            e > now -> { running = true; rem = e - now; update(rem) }
+            e > now -> { running = true; rem = e - now; update(rem); TimerForegroundService.start(context) }
             e in 1..now -> { prefs.edit().putLong("timer_end_ms", 0).putBoolean("timer_overtime_mode", true)
                 .putLong("timer_finished_at", e).apply(); overtime = true; overtimeMs = now - e; TimerForegroundService.start(context) }
             pRem > 0 -> { paused = true; rem = pRem; update(pRem) } } }
@@ -9903,7 +9994,7 @@ fun TimerUnitInput(label: String, value: Int, max: Int, onValueChange: (Int) -> 
     var focused by remember { mutableStateOf(false) }
     LaunchedEffect(value, focused) { if (!focused) text = value.coerceIn(0, max).toString().padStart(2,'0') }
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, fontSize = 20.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f), modifier = Modifier.weight(1f))
+        Text(label, fontSize = 24.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Serif, color = MaterialTheme.colorScheme.onBackground, modifier = Modifier.weight(1f))
         IconButton(onClick = { onValueChange((value - 1).coerceAtLeast(0)) }, enabled = value > 0, modifier = Modifier.size(40.dp)) {
             Text("-", fontSize = 24.sp, fontWeight = FontWeight.Bold)
         }
@@ -9925,14 +10016,19 @@ fun StopwatchScreen() {
         return if (st > 0) a + (System.currentTimeMillis() - st) else a }
     fun upd(t: Long) { val tt = t / 1000; ms = ((t % 1000) / 10).toInt().coerceIn(0, 99); s = (tt % 60).toInt()
         m = ((tt / 60) % 60).toInt(); h = ((tt / 3600) % 24).toInt(); d = (tt / 86400).toInt() }
-    LaunchedEffect(Unit) { val t = calc(); hasV = t > 0; upd(t); running = prefs.getLong("sw_last_start_ms", 0) > 0 }
-    LaunchedEffect(running) { while (running) { hasV = calc() > 0; upd(calc()); delay(10) } }
+    LaunchedEffect(Unit) { val t = calc(); hasV = t > 0; upd(t); running = prefs.getLong("sw_last_start_ms", 0) > 0
+        if (running) TimerForegroundService.startSw(context) }   // вернуть уведомление после перезапуска приложения
+    LaunchedEffect(running) { while (running) {
+        if (prefs.getLong("sw_last_start_ms", 0) <= 0L) { running = false; upd(calc()); break }  // остановлен из уведомления
+        hasV = calc() > 0; upd(calc()); delay(10) } }
     fun start() { prefs.edit().putLong("sw_accumulated_ms", prefs.getLong("sw_accumulated_ms", 0)).putLong("sw_last_start_ms", System.currentTimeMillis()).apply()
-        running = true; hasV = true }
+        running = true; hasV = true; TimerForegroundService.startSw(context) }
     fun pause() { val a = prefs.getLong("sw_accumulated_ms", 0); val st = prefs.getLong("sw_last_start_ms", 0)
         val na = if (st > 0) a + (System.currentTimeMillis() - st) else a
-        prefs.edit().putLong("sw_accumulated_ms", na).putLong("sw_last_start_ms", 0).apply(); running = false; upd(na) }
-    fun reset() { prefs.edit().putLong("sw_accumulated_ms", 0).putLong("sw_last_start_ms", 0).apply(); running = false; hasV = false; upd(0) }
+        prefs.edit().putLong("sw_accumulated_ms", na).putLong("sw_last_start_ms", 0).apply(); running = false; upd(na)
+        TimerForegroundService.stopSw(context) }
+    fun reset() { prefs.edit().putLong("sw_accumulated_ms", 0).putLong("sw_last_start_ms", 0).apply(); running = false; hasV = false; upd(0)
+        TimerForegroundService.stopSw(context) }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
         TimeUnitRow(d, L.t("sw_days")); TimeUnitRow(h, L.t("sw_hours")); TimeUnitRow(m, L.t("sw_minutes")); TimeUnitRow(s, L.t("sw_seconds")); TimeUnitRow(ms, L.t("sw_ms"))
         Spacer(Modifier.height(48.dp))
@@ -9951,7 +10047,7 @@ fun StopwatchScreen() {
 @Composable
 fun TimeUnitRow(value: Int, label: String) {
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-        Text(label, fontSize = 22.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f))
+        Text(label, fontSize = 26.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Serif, color = MaterialTheme.colorScheme.onBackground)
         Text(value.coerceIn(0, 99).toString().padStart(2,'0'), fontSize = 44.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold) } }
 
 @Composable
@@ -12585,7 +12681,7 @@ fun BackupCommunicationScreen() {
             mgrTick++                                           // переключаем экран на новый экземпляр
             Toast.makeText(context, L.t("backup_fg_off_toast"), Toast.LENGTH_SHORT).show()
         }, modifier = Modifier.fillMaxWidth().height(52.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Color.Red)) { Text(L.t("bk_disconnect"), fontSize = 16.sp) }
+            colors = ButtonDefaults.buttonColors(containerColor = Color.Red, contentColor = Color.White)) { Text(L.t("bk_disconnect"), fontSize = 16.sp) }
         if (isDiscovering) { Spacer(Modifier.height(8.dp)); Row(verticalAlignment = Alignment.CenterVertically) {
             CircularProgressIndicator(Modifier.size(20.dp)); Spacer(Modifier.width(8.dp)); Text(L.t("bk_searching"), fontSize = 14.sp) } }
         Spacer(Modifier.height(8.dp))
