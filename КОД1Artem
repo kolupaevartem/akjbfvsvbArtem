@@ -3,6 +3,7 @@
 package com.example.universalforchp
 
 import android.os.Vibrator
+import androidx.compose.ui.composed
 import android.media.MediaPlayer
 import android.media.AudioAttributes
 import androidx.compose.foundation.Canvas
@@ -161,6 +162,13 @@ import kotlin.math.pow
 import kotlin.math.sqrt
 
 private val Context.dataStore by preferencesDataStore("notes")
+
+/** Тап вне поля ввода — снять фокус и скрыть клавиатуру. */
+fun Modifier.clearFocusOnOutsideTap(): Modifier = composed {
+    val fm = androidx.compose.ui.platform.LocalFocusManager.current
+    val kb = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    pointerInput(Unit) { detectTapGestures(onTap = { fm.clearFocus(); kb?.hide() }) }
+}
 
 // ==================== Модели данных ====================
 data class AlarmItem(val id: String, val hour: Int, val minute: Int,
@@ -3364,8 +3372,6 @@ object AppSettings {
     fun getLanguage(ctx: Context): String = prefs(ctx).getString("language", "ru") ?: "ru"
     fun setLanguage(ctx: Context, v: String) { prefs(ctx).edit().putString("language", v).apply() }
 
-    fun getAutoCleanDays(ctx: Context): Int = prefs(ctx).getInt("auto_clean_days", 0)
-    fun setAutoCleanDays(ctx: Context, v: Int) { prefs(ctx).edit().putInt("auto_clean_days", v).apply() }
 
     fun isPinEnabled(ctx: Context) = prefs(ctx).getBoolean("pin_enabled", false)
     fun setPinEnabled(ctx: Context, v: Boolean) { prefs(ctx).edit().putBoolean("pin_enabled", v).apply() }
@@ -3416,18 +3422,6 @@ object AppSettings {
         return size
     }
 
-    /** Очищает папку, удаляя файлы старше [maxAgeDays] дней. Возвращает количество удалённых файлов. */
-    fun cleanOldFiles(folder: File, maxAgeDays: Int): Int {
-        if (!folder.exists()) return 0
-        val cutoff = System.currentTimeMillis() - maxAgeDays * 86_400_000L
-        var deleted = 0
-        folder.walkTopDown().forEach { file ->
-            if (file.isFile && file.lastModified() < cutoff) {
-                if (file.delete()) deleted++
-            }
-        }
-        return deleted
-    }
 
     /** Полностью очищает папку. Возвращает количество удалённых файлов. */
     fun clearFolder(folder: File): Int {
@@ -4153,13 +4147,15 @@ object VoicePlayer {
     }
 }
 
-private fun getAudioDurationMs(path: String): Long = try {
+private fun getAudioDurationMs(path: String): Long {
     val mmr = android.media.MediaMetadataRetriever()
-    mmr.setDataSource(path)
-    val d = mmr.extractMetadata(
-        android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-    mmr.release(); d
-} catch (_: Exception) { 0L }
+    return try {
+        mmr.setDataSource(path)
+        mmr.extractMetadata(
+            android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+    } catch (_: Exception) { 0L }
+    finally { try { mmr.release() } catch (_: Exception) {} }
+}
 
 fun formatDuration(ms: Long): String {
     val total = (ms / 1000L).coerceAtLeast(0L)
@@ -4511,6 +4507,16 @@ object BackupServiceHolder {
                             ?: return@launch
                         try { startSyncWithPeer(app, pk) }
                         catch (e: Exception) { Log.e(TAG, "sync: ${e.message}", e) }
+                    }
+                } else {
+                    // Обрыв: ack «прочитано» мог быть записан в полумёртвый сокет
+                    // (flush() прошёл, данные не дошли). Снимаем флаг — при переподключении
+                    // resendPendingMessages отошлёт их заново; чужой обработчик "S" идемпотентен.
+                    _messagesMap.update { map ->
+                        map.mapValues { (_, l) ->
+                            l.map { if (it.senderId != "me" && it.type != "system" && it.isRead && it.isReadReported)
+                                it.copy(isReadReported = false) else it }
+                        }
                     }
                 }
             }
@@ -6200,7 +6206,10 @@ class TimerForegroundService : Service() {
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(pi).setFullScreenIntent(pi, true)
             .setPriority(NotificationCompat.PRIORITY_MAX).setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC).setOngoing(true).setAutoCancel(false)
-            .setSound(null).setVibrate(longArrayOf(0, 800, 400, 800, 400)).addAction(0, L.t("timer_stop"), TimerControl.stopPi(this)).build()
+            .setSound(null).setVibrate(longArrayOf(0, 800, 400, 800, 400))
+            .addAction(0, L.t("timer_stop"), TimerControl.stopPi(this))
+            .addAction(0, "+5 " + L.t("timer_minutes"), TimerControl.add5Pi(this))
+            .build()
         startForeground(NOTIFICATION_ID, n)
         if (!TimerSoundPlayer.isPlaying) TimerSoundPlayer.start(this, AppSettings.getTimerSoundUri(this))
         try { startActivity(fsi) } catch (e: Exception) { Log.w("TimerFG", "startActivity failed: ${e.message}") }
@@ -6434,6 +6443,7 @@ fun CalendarScreen() {
 
         AlertDialog(
             onDismissRequest = { editorOpen = false },
+            modifier = Modifier.clearFocusOnOutsideTap(),
             title = { Text(if (ex == null) L.t("calendar_new_event") else L.t("calendar_edit_event")) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -6571,7 +6581,7 @@ fun CalendarScreen() {
 
         Dialog(onDismissRequest = { placeOpen = false },
             properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Surface(Modifier.fillMaxWidth(0.95f).wrapContentHeight(),
+            Surface(Modifier.fillMaxWidth(0.95f).wrapContentHeight().clearFocusOnOutsideTap(),
                 shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
                 Column(Modifier.padding(16.dp)) {
                     Text(L.t("calendar_choose_place"), fontSize = 18.sp, fontWeight = FontWeight.Bold)
@@ -7207,17 +7217,6 @@ class MainActivity : ComponentActivity() {
             LegalState.shouldShow.value = true
         }
 
-        // Автоочистка старых файлов при запуске
-        val autoCleanDays = AppSettings.getAutoCleanDays(this)
-        if (autoCleanDays > 0) {
-            kotlinx.coroutines.GlobalScope.launch(kotlinx.coroutines.Dispatchers.IO) {                val folders = listOf(
-                java.io.File(cacheDir, "repack")
-            )
-                folders.forEach { folder ->
-                    AppSettings.cleanOldFiles(folder, autoCleanDays)
-                }
-            }
-        }
 
         setContent {
             val themeMode by ThemeState.theme.collectAsState()
@@ -8039,6 +8038,7 @@ fun UniversalApp() {
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
                 .padding(padding)
+                .clearFocusOnOutsideTap()
         ) {
             when (tabIndex) {
                 0 -> CalculatorScreen()
@@ -9555,7 +9555,7 @@ fun AlarmScreen() {
                 scope.launch { snackbarHostState.showSnackbar(L.t("alarm_deleted"), duration = SnackbarDuration.Short) } }) { Text(L.t("delete"), color = MaterialTheme.colorScheme.error) } },
             dismissButton = { TextButton(onClick = { showDel = false; toDel = null }) { Text(L.t("cancel")) } })
         if (showDialog) Dialog(onDismissRequest = { showDialog = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(16.dp).verticalScroll(rememberScrollState())) {
+            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(16.dp).verticalScroll(rememberScrollState()).clearFocusOnOutsideTap()) {
                 Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(if (editing == null) L.t("alarm_create") else L.t("alarm_edit"), fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 24.dp))
                     var hT by remember { mutableStateOf(sh.toString().padStart(2,'0')) }
@@ -9659,6 +9659,10 @@ object TimerControl {
     fun stopPi(c: Context): PendingIntent = PendingIntent.getBroadcast(c, 4243,
         Intent(c, TimerReceiver::class.java).setAction(ACTION_STOP),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    const val ACTION_ADD5 = "com.example.universalforchp.TIMER_ADD5"
+    fun add5Pi(c: Context): PendingIntent = PendingIntent.getBroadcast(c, 4244,
+        Intent(c, TimerReceiver::class.java).setAction(ACTION_ADD5),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     fun stopAll(c: Context) {
         TimerScheduler.cancel(c); TimerSoundPlayer.stop(); TimerForegroundService.stop(c)
         (c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(1002)
@@ -9670,6 +9674,15 @@ object TimerControl {
 class TimerReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == TimerControl.ACTION_STOP) { TimerControl.stopAll(context); return }
+        if (intent.action == TimerControl.ACTION_ADD5) {
+            val p = context.getSharedPreferences("timer", Context.MODE_PRIVATE)
+            val newEnd = System.currentTimeMillis() + 5 * 60_000L
+            p.edit().putLong("timer_end_ms", newEnd).putLong("timer_total_ms", p.getLong("timer_total_ms", 0L) + 5 * 60_000L)
+                .putBoolean("timer_overtime_mode", false).putLong("timer_finished_at", 0).apply()
+            TimerSoundPlayer.stop()
+            TimerScheduler.schedule(context, 5 * 60_000L)
+            MainActivity.pendingTimerFlow.value = false
+            return }
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         @Suppress("DEPRECATION")
         val wl = pm.newWakeLock(PowerManager.FULL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE, "TimerReceiver::wake")
@@ -9713,25 +9726,44 @@ fun TimerScreen() {
             e in 1..now -> { prefs.edit().putLong("timer_end_ms", 0).putBoolean("timer_overtime_mode", true)
                 .putLong("timer_finished_at", e).apply(); overtime = true; overtimeMs = now - e; TimerForegroundService.start(context) }
             pRem > 0 -> { paused = true; rem = pRem; update(pRem) } } }
-    LaunchedEffect(running) { while (running) { val e = prefs.getLong("timer_end_ms", 0); val r = (e - System.currentTimeMillis()).coerceAtLeast(0)
-        rem = r; update(r)
-        if (r <= 0) { prefs.edit().putLong("timer_end_ms", 0).putLong("timer_paused_remaining_ms", 0)
-            .putBoolean("timer_overtime_mode", true).putLong("timer_finished_at", System.currentTimeMillis()).apply()
-            TimerScheduler.cancel(context); running = false; overtime = true; overtimeMs = 0
-            TimerForegroundService.start(context); break }
-        delay(200) } }
+    LaunchedEffect(running) {
+        var lastSignalAt = 0L
+        while (running) {
+            val e = prefs.getLong("timer_end_ms", 0); val r = (e - System.currentTimeMillis()).coerceAtLeast(0)
+            rem = r; update(r)
+            if (r <= 0) { prefs.edit().putLong("timer_end_ms", 0).putLong("timer_paused_remaining_ms", 0)
+                .putBoolean("timer_overtime_mode", true).putLong("timer_finished_at", System.currentTimeMillis()).apply()
+                TimerScheduler.cancel(context); running = false; overtime = true; overtimeMs = 0
+                TimerForegroundService.start(context); break }
+            // вибросигнал в последнюю минуту (каждые 10 секунд)
+            if (r in 1..60_000L) {
+                val now = System.currentTimeMillis()
+                if (now - lastSignalAt >= 10_000L) {
+                    val vb = context.getSystemService(Context.VIBRATOR_SERVICE) as? android.os.Vibrator
+                    if (vb != null) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                            vb.vibrate(android.os.VibrationEffect.createOneShot(200, android.os.VibrationEffect.DEFAULT_AMPLITUDE))
+                        else
+                            @Suppress("DEPRECATION") vb.vibrate(200)
+                    }
+                    lastSignalAt = now
+                }
+            }
+            delay(200) } }
     LaunchedEffect(overtime) { while (overtime) { val fin = prefs.getLong("timer_finished_at", System.currentTimeMillis())
         overtimeMs = (System.currentTimeMillis() - fin).coerceAtLeast(0); delay(200) } }
     fun start() { val d = (h * 3600L + m * 60L + s) * 1000L; if (d <= 0) return
         prefs.edit().putLong("timer_end_ms", System.currentTimeMillis() + d).putLong("timer_paused_remaining_ms", 0)
             .putLong("timer_total_ms", d).putBoolean("timer_overtime_mode", false).putLong("timer_finished_at", 0).apply()
-        total = d; rem = d; TimerScheduler.schedule(context, d); running = true; paused = false }
+        total = d; rem = d; TimerScheduler.schedule(context, d); running = true; paused = false
+        TimerForegroundService.start(context) }
     fun pause() { val e = prefs.getLong("timer_end_ms", 0); val r = (e - System.currentTimeMillis()).coerceAtLeast(0)
         prefs.edit().putLong("timer_end_ms", 0).putLong("timer_paused_remaining_ms", r).apply()
-        TimerScheduler.cancel(context); running = false; paused = true; rem = r; update(r) }
+        TimerScheduler.cancel(context); TimerForegroundService.stop(context); running = false; paused = true; rem = r; update(r) }
     fun resume() { val r = prefs.getLong("timer_paused_remaining_ms", 0); if (r <= 0) return
         prefs.edit().putLong("timer_end_ms", System.currentTimeMillis() + r).putLong("timer_paused_remaining_ms", 0).apply()
-        TimerScheduler.schedule(context, r); running = true; paused = false }
+        TimerScheduler.schedule(context, r); running = true; paused = false
+        TimerForegroundService.start(context) }
     fun stopAll() { TimerControl.stopAll(context)
         running = false; paused = false; overtime = false; total = 0L; rem = 0L; h = 0; m = 0; s = 0; overtimeMs = 0 }
 
@@ -9872,8 +9904,6 @@ private fun StorageSection(context: Context) {
     var sizes by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var totalSize by remember { mutableStateOf(0L) }
     var showClearDialog by remember { mutableStateOf<String?>(null) }
-    var showAutoCleanDialog by remember { mutableStateOf(false) }
-    var autoCleanDays by remember { mutableStateOf(AppSettings.getAutoCleanDays(context)) }
 
     val scope = rememberCoroutineScope()
 
@@ -9944,21 +9974,6 @@ private fun StorageSection(context: Context) {
         Spacer(Modifier.height(16.dp))
         HorizontalDivider()
         Spacer(Modifier.height(12.dp))
-
-        Text(L.t("storage_autoclean"), fontSize = 14.sp)
-        Spacer(Modifier.height(6.dp))
-        Text(
-            when (autoCleanDays) {
-                0 -> L.t("storage_autoclean_off")
-                else -> L.f("storage_days", autoCleanDays)
-            },
-            fontSize = 13.sp, color = Color.Gray
-        )
-        Spacer(Modifier.height(8.dp))
-        Button(
-            onClick = { showAutoCleanDialog = true },
-            modifier = Modifier.fillMaxWidth()
-        ) { Text(L.t("storage_autoclean_setup")) }
     }
 
     // Диалог подтверждения очистки
@@ -9971,62 +9986,43 @@ private fun StorageSection(context: Context) {
             isDangerous = isDangerous,
             onConfirm = {
                 scope.launch(Dispatchers.IO) {
-                    val folder = folders[dialogKey]
-                    if (folder != null) {
-                        AppSettings.clearFolder(folder)
-                        // Пересчитываем размеры
-                        val result = mutableMapOf<String, Long>()
-                        var total = 0L
-                        folders.forEach { (k, f) ->
-                            val s = AppSettings.getFolderSize(f)
-                            result[k] = s
-                            total += s
+                    when (dialogKey) {
+                        "shared_prefs" -> {
+                            // сначала гасим всё выставленное, иначе осиротеет и будет звонить
+                            val ap = context.getSharedPreferences("alarms", Context.MODE_PRIVATE)
+                            ap.getString("alarm_ids", "").orEmpty().split(",").filter { it.isNotBlank() }
+                                .forEach { AlarmAlertActivity.cancelAlarm(context, it) }
+                            AlarmRing.activeId?.let { AlarmRing.stopRing(context, it) }
+                            TimerControl.stopAll(context)
+                            context.getSharedPreferences("holidays_store", Context.MODE_PRIVATE)
+                                .edit().remove("list").apply()
+                            HolidayNotifier.rescheduleAll(context)   // отменит сохранённые коды событий
+                            BackupServiceHolder.shutdown()
+                            // чистим через edit().clear(), а не удалением файлов —
+                            // живые экземпляры SharedPreferences иначе перезапишут файлы из памяти
+                            listOf("app_settings", "alarms", "holidays_store", "backup_chat_storage",
+                                "notif_ch_prefs", "pin_lockout_state", "device_identity", "timer")
+                                .forEach { context.getSharedPreferences(it, Context.MODE_PRIVATE).edit().clear().apply() }
+                            withContext(Dispatchers.Main) { (context as? Activity)?.recreate() }
                         }
-                        sizes = result
-                        totalSize = total
+                        "datastore" -> context.dataStore.edit { it.clear() }
+                        "all_files" -> {
+                            AppSettings.clearFolder(context.filesDir)
+                            context.getExternalFilesDir(null)?.let { AppSettings.clearFolder(it) }
+                        }
+                        else -> folders[dialogKey]?.let { AppSettings.clearFolder(it) }
                     }
+                    val result = mutableMapOf<String, Long>()
+                    var total = 0L
+                    folders.forEach { (k, f) ->
+                        val s = AppSettings.getFolderSize(f)
+                        result[k] = s; total += s
+                    }
+                    sizes = result; totalSize = total
                 }
                 showClearDialog = null
             },
             onDismiss = { showClearDialog = null }
-        )
-    }
-
-    if (showAutoCleanDialog) {
-        val options = listOf(0, 7, 14, 30, 60, 90)
-        AlertDialog(
-            onDismissRequest = { showAutoCleanDialog = false },
-            title = { Text(L.t("storage_autoclean_title")) },
-            text = {
-                Column {
-                    Text(L.t("storage_autoclean_desc"))
-                    Spacer(Modifier.height(12.dp))
-                    options.forEach { days ->
-                        Row(
-                            Modifier.fillMaxWidth().clickable {
-                                autoCleanDays = days
-                                AppSettings.setAutoCleanDays(context, days)
-                                showAutoCleanDialog = false
-                            }.padding(vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(
-                                selected = autoCleanDays == days,
-                                onClick = {
-                                    autoCleanDays = days
-                                    AppSettings.setAutoCleanDays(context, days)
-                                    showAutoCleanDialog = false
-                                }
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(if (days == 0) L.t("storage_off") else L.f("storage_days", days))
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showAutoCleanDialog = false }) { Text(L.t("close")) }
-            }
         )
     }
 }
@@ -10141,6 +10137,10 @@ fun SettingsScreen() {
                 val text = context.contentResolver.openInputStream(uri)?.use {
                     String(it.readBytes(), Charsets.UTF_8)
                 } ?: throw IllegalStateException("openInputStream = null")
+                val apOld = context.getSharedPreferences("alarms", Context.MODE_PRIVATE)
+                apOld.getString("alarm_ids", "").orEmpty().split(",").filter { it.isNotBlank() }
+                    .forEach { AlarmAlertActivity.cancelAlarm(context, it) }
+                AlarmRing.activeId?.let { AlarmRing.stopRing(context, it) }
                 if (!DataBackup.restore(context, text)) throw IllegalStateException("bad format")
 
                 BackupServiceHolder.shutdown()
@@ -11303,6 +11303,8 @@ class WiFiDirectManager(private val context: Context) {
     val gaveUp: StateFlow<Boolean> = _gaveUp
     private val _connectedPeerMac = MutableStateFlow<String?>(null)
     val connectedPeerMac: StateFlow<String?> = _connectedPeerMac
+    private val _connectedPeerUuid = MutableStateFlow<String?>(null)
+    val connectedPeerUuid: StateFlow<String?> = _connectedPeerUuid
     private val _activeTargetMac = MutableStateFlow<String?>(null)
     val activeTargetMac: StateFlow<String?> = _activeTargetMac
 
@@ -11354,6 +11356,7 @@ class WiFiDirectManager(private val context: Context) {
         _socketsReady.value = any
         if (!any) {
             _connectedPeerMac.value = null
+            _connectedPeerUuid.value = null
             _activeTargetMac.value = null
         }
     }
@@ -11364,7 +11367,7 @@ class WiFiDirectManager(private val context: Context) {
 
     /** Вызывается из BackupServiceHolder после HELLO: MAC, по которому создан чат. */
     fun markPeerConnected(mac: String) {
-        if (mac.isNotBlank() && !isPlaceholderAddress(mac)) _connectedPeerMac.value = mac
+        if (looksLikeAddress(mac) && !isPlaceholderAddress(mac)) _connectedPeerMac.value = mac
     }
 
     private fun hasPermissions(): Boolean =
@@ -11648,6 +11651,7 @@ class WiFiDirectManager(private val context: Context) {
 
     fun disconnect() {
         _connectedPeerMac.value = null
+        _connectedPeerUuid.value = null
         _isConnected.value = false
         connectTimeout?.let { Handler(Looper.getMainLooper()).removeCallbacks(it) }
         connectTimeout = null
@@ -11921,7 +11925,7 @@ class WiFiDirectManager(private val context: Context) {
             val safeName = myName.replace("|", "_").replace("\n", " ")
             val safeUuid = myUuid.replace("|", "_")
 
-            repeat(3) { i ->
+            repeat(4) { i ->
                 val myMac = _myDevice.value?.deviceAddress?.takeIf { !isPlaceholderAddress(it) } ?: ""
                 try {
                     val safeMac = myMac.replace("|", "_")
@@ -11931,7 +11935,7 @@ class WiFiDirectManager(private val context: Context) {
                         w.write(line + "\n"); w.flush()
                     }
                 } catch (_: Exception) { return }
-                if (i < 2) try { delay(if (i == 0) 500L else 1500L) } catch (_: Exception) { return }
+                if (i < 3) try { delay(if (i == 0) 500L else if (i == 1) 1500L else 3000L) } catch (_: Exception) { return }
             }
         } finally {
             helloInProgress.remove(s)
@@ -11971,9 +11975,12 @@ class WiFiDirectManager(private val context: Context) {
         try {
             val r = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
             while (!socket.isClosed && !userDisconnect) {
+                // soTimeout (20 с) даёт SocketTimeoutException при тишине — это НЕ обрыв:
+                // мёртвого пира определяет heartbeat (90 с). Рвём только на настоящем EOF.
                 val line = try {
-                    withTimeoutOrNull(SOCKET_SO_TIMEOUT_MS.toLong()) { r.readLine() }
-                } catch (_: Exception) { null }
+                    r.readLine()
+                } catch (_: java.net.SocketTimeoutException) { continue }
+                catch (_: Exception) { null }
 
                 if (line == null) break
                 lastReceivedAt[socket] = System.currentTimeMillis()
@@ -11983,11 +11990,12 @@ class WiFiDirectManager(private val context: Context) {
                     val parts = line.substring(6).split("|", limit = 3)
                     val uuid = parts.getOrNull(0)?.trim().orEmpty()
                     val mac = parts.getOrNull(1)?.trim().orEmpty()
-                    if (mac.isNotBlank() && !isPlaceholderAddress(mac)) {
+                    if (looksLikeAddress(mac) && !isPlaceholderAddress(mac)) {
                         _connectedPeerMac.value = mac
                     }
                     if (peerUuid == null && uuid.isNotBlank()) {
                         peerUuid = uuid
+                        _connectedPeerUuid.value = uuid
                         writeMutex.withLock {
                             pendingSockets.remove(socket)
                             peerSockets[uuid] = socket
@@ -12257,8 +12265,10 @@ fun SignalBars(level: Int, modifier: Modifier = Modifier) {
 fun BackupCommunicationScreen() {
     val context = LocalContext.current
     LaunchedEffect(Unit) {
-        BackupServiceHolder.init(context)
-        if (AppSettings.isBackupServiceEnabled(context)) BackupCommunicationService.start(context)
+        if (AppSettings.isBackupServiceEnabled(context)) {
+            BackupServiceHolder.init(context)
+            BackupCommunicationService.start(context)
+        }
     }
     val mgr = remember { BackupServiceHolder.getManager() }
     val devices by (mgr?.devices?.collectAsState() ?: MutableStateFlow(emptyList<WifiP2pDevice>()).collectAsState())
@@ -12271,6 +12281,7 @@ fun BackupCommunicationScreen() {
     val reconnectAttempts by (mgr?.reconnectAttempts?.collectAsState() ?: MutableStateFlow(0).collectAsState())
     val gaveUp by (mgr?.gaveUp?.collectAsState() ?: MutableStateFlow(false).collectAsState())
     val connectedPeerMac by mgr?.connectedPeerMac?.collectAsState() ?: remember { mutableStateOf<String?>(null) }
+    val connectedPeerUuid by mgr?.connectedPeerUuid?.collectAsState() ?: remember { mutableStateOf<String?>(null) }
     val activeTargetMac by mgr?.activeTargetMac?.collectAsState() ?: remember { mutableStateOf<String?>(null) }
     val contacts by BackupServiceHolder.contacts.collectAsState()
     val chats by BackupServiceHolder.chats.collectAsState()
@@ -12472,7 +12483,13 @@ fun BackupCommunicationScreen() {
                 contentColor = Color.White)
         ) { Text(L.t("bk_refresh"), fontSize = 16.sp, color = Color.White) }
         Spacer(Modifier.height(6.dp))
-        Button(onClick = { mgr?.disconnect() }, enabled = isConnected, modifier = Modifier.fillMaxWidth().height(52.dp),
+        Button(onClick = {
+            mgr?.disconnect()                                  // рвём текущее соединение
+            AppSettings.setBackupServiceEnabled(context, false) // чтобы сервис/onResume не подняли заново
+            BackupCommunicationService.stop(context)            // убиваем foreground-сервис и его 30-сек цикл
+            BackupServiceHolder.shutdown()                      // cleanup(): гасим поиск, receiver, scope
+            Toast.makeText(context, L.t("backup_fg_off_toast"), Toast.LENGTH_SHORT).show()
+        }, modifier = Modifier.fillMaxWidth().height(52.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Color.Red)) { Text(L.t("bk_disconnect"), fontSize = 16.sp) }
         if (isDiscovering) { Spacer(Modifier.height(8.dp)); Row(verticalAlignment = Alignment.CenterVertically) {
             CircularProgressIndicator(Modifier.size(20.dp)); Spacer(Modifier.width(8.dp)); Text(L.t("bk_searching"), fontSize = 14.sp) } }
@@ -12497,7 +12514,8 @@ fun BackupCommunicationScreen() {
                     }
                     val dn = customName ?: bestDeviceName(d)
 
-                    val isPeerConnected = socketsReady && connectedPeerMac == d.deviceAddress
+                    val isPeerConnected = socketsReady && (connectedPeerMac == d.deviceAddress ||
+                            (existingContact?.deviceId?.isNotBlank() == true && existingContact.deviceId == connectedPeerUuid))
                     val isConnecting = activeTargetMac == d.deviceAddress && !isPeerConnected && !gaveUp
 
 
