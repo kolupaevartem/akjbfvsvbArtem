@@ -6102,13 +6102,27 @@ class BackupCommunicationService : Service() {
         // Периодически проверяем и восстанавливаем Wi-Fi Direct (маячок присутствия).
         // Интервал читаем каждый цикл — смена настройки действует без перезапуска сервиса.
         serviceScope.launch {
+            val nmS = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            var lastText = L.t("notif_backup_text")
             while (isActive) {
                 val idx = AppSettings.getBeaconIntervalIndex(this@BackupCommunicationService)
                 delay(AppSettings.BEACON_INTERVAL_MILLIS.getOrNull(idx) ?: 30_000L)
-                try {
-                    BackupServiceHolder.getManager()?.ensureWifiAndDiscovery()
-                } catch (e: Exception) {
-                    Log.w("BackupService", "ensureWifiAndDiscovery failed: ${e.message}")
+                // флаг выключили где-то ещё — честно гаснем вместе с уведомлением
+                if (!AppSettings.isBackupServiceEnabled(this@BackupCommunicationService)) {
+                    nmS.cancel(NOTIFICATION_ID); stopSelf(); break }
+                val m = BackupServiceHolder.getManager()
+                try { m?.ensureWifiAndDiscovery() }
+                catch (e: Exception) { Log.w("BackupService", "ensureWifiAndDiscovery failed: ${e.message}") }
+                // текст уведомления = реальное состояние, а не вечное «активна»
+                val text = when {
+                    m == null -> L.t("wifi_status_unavailable")
+                    m.socketsReady.value -> L.t("bk_status_connected")
+                    !m.isP2pEnabled.value -> L.t("wifi_status_disabled")
+                    else -> L.t("notif_backup_text")
+                }
+                if (text != lastText) {
+                    lastText = text
+                    try { nmS.notify(NOTIFICATION_ID, buildNotifText(text)) } catch (_: Exception) {}
                 }
             }
         }
@@ -6167,14 +6181,17 @@ class BackupCommunicationService : Service() {
                 NotificationChannel(CHANNEL_ID, L.t("ch_backup"), NotificationManager.IMPORTANCE_LOW).apply {
                     description = L.t("ch_backup_desc"); setShowBadge(false) }) } }
 
-    private fun buildNotification(): android.app.Notification {
+    private fun buildNotification(): android.app.Notification = buildNotifText(L.t("notif_backup_text"))
+
+    private fun buildNotifText(text: String): android.app.Notification {
         val pi = PendingIntent.getActivity(this, 0,
             Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP) },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(L.t("notif_backup_title")).setContentText(L.t("notif_backup_text"))
+            .setContentTitle(L.t("notif_backup_title")).setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth).setContentIntent(pi).setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW).setCategory(NotificationCompat.CATEGORY_SERVICE).build() }
 }
 
@@ -6209,7 +6226,7 @@ class AlarmForegroundService : Service() {
 class TimerForegroundService : Service() {
     companion object {
         private const val CHANNEL_ID = "timer_channel"            // время вышло — звенит
-        private const val RUN_CHANNEL_ID = "timer_run_channel_v2" // идёт отсчёт — тихий
+        private const val RUN_CHANNEL_ID = "timer_run_channel_v2" // отсчёт/пауза — тихий
         private const val SW_CHANNEL_ID = "stopwatch_channel"     // секундомер
         private const val NOTIFICATION_ID = 1002
         private const val SW_NOTIFICATION_ID = 1003
@@ -6219,72 +6236,153 @@ class TimerForegroundService : Service() {
         private const val MODE_REBUILD = "rebuild"
         fun start(context: Context) = send(context, null)
         fun startSw(context: Context) = send(context, MODE_SW)
-        fun startRebuild(context: Context) = send(context, MODE_REBUILD)
+        fun startRebuild(context: Context): Boolean = send(context, MODE_REBUILD)
         fun stop(context: Context) = send(context, MODE_TIMER_GONE)
         fun stopSw(context: Context) = send(context, MODE_SW_GONE)
-        private fun send(context: Context, mode: String?) {
+        private fun send(context: Context, mode: String?): Boolean {
             val i = Intent(context, TimerForegroundService::class.java)
             if (mode != null) i.putExtra("mode", mode)
-            try {
+            return try {
                 val needFg = mode == null || mode == MODE_SW || mode == MODE_REBUILD
                 if (needFg && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(i)
                 else context.startService(i)
-            } catch (e: Exception) { Log.w("TimerFG", "send($mode): ${e.message}") } } }
+                true
+            } catch (e: Exception) { Log.w("TimerFG", "send($mode): ${e.message}"); false } }
+        fun fmtHms(ms: Long): String {
+            val t = ms.coerceAtLeast(0) / 1000
+            return String.format(Locale.US, "%02d:%02d:%02d", t / 3600, (t % 3600) / 60, t % 60) }
+        /** FGS из фона запретили — рисуем уведомления напрямую, без сервиса. */
+        fun postFallbackNotifications(c: Context) {
+            try {
+                val nm = c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val tp = c.getSharedPreferences("timer", Context.MODE_PRIVATE)
+                val swp = c.getSharedPreferences("stopwatch", Context.MODE_PRIVATE)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    if (nm.getNotificationChannel(RUN_CHANNEL_ID) == null) nm.createNotificationChannel(
+                        NotificationChannel(RUN_CHANNEL_ID, L.t("timer_channel"), NotificationManager.IMPORTANCE_DEFAULT).apply {
+                            enableVibration(false); setSound(null, null); setShowBadge(false) })
+                    if (nm.getNotificationChannel(SW_CHANNEL_ID) == null) nm.createNotificationChannel(
+                        NotificationChannel(SW_CHANNEL_ID, L.t("time_tab_stopwatch"), NotificationManager.IMPORTANCE_DEFAULT).apply {
+                            enableVibration(false); setSound(null, null); setShowBadge(false) }) }
+                val ringing = tp.getBoolean("timer_overtime_mode", false)
+                val end = tp.getLong("timer_end_ms", 0)
+                val pRem = tp.getLong("timer_paused_remaining_ms", 0)
+                val openT = PendingIntent.getActivity(c, 1002, Intent(c, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    putExtra(MainActivity.EXTRA_OPEN_TIMER, true) },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                if (ringing) {
+                    nm.notify(NOTIFICATION_ID, NotificationCompat.Builder(c, CHANNEL_ID)
+                        .setContentTitle(L.t("timer_channel")).setContentText(L.t("timer_notif_text"))
+                        .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(openT)
+                        .setPriority(NotificationCompat.PRIORITY_MAX).setCategory(NotificationCompat.CATEGORY_ALARM)
+                        .setOngoing(true).setAutoCancel(false).setOnlyAlertOnce(true).setSound(null)
+                        .setVibrate(longArrayOf(0, 800, 400, 800, 400))
+                        .addAction(0, L.t("timer_stop"), TimerControl.stopPi(c))
+                        .addAction(0, "+5 " + L.t("timer_minutes"), TimerControl.add5Pi(c)).build())
+                    if (!TimerSoundPlayer.isPlaying) TimerSoundPlayer.start(c, AppSettings.getTimerSoundUri(c))
+                } else if (end > System.currentTimeMillis() || pRem > 0) {
+                    val runningNow = end > System.currentTimeMillis()
+                    val b = NotificationCompat.Builder(c, RUN_CHANNEL_ID)
+                        .setContentTitle(if (runningNow) L.t("widget_cd_title") else L.t("chat_pause"))
+                        .setContentText(fmtHms(if (runningNow) end - System.currentTimeMillis() else pRem))
+                        .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(openT)
+                        .setPriority(NotificationCompat.PRIORITY_DEFAULT).setOngoing(true).setAutoCancel(false)
+                        .setOnlyAlertOnce(true).setSound(null)
+                        .addAction(0, L.t("timer_stop"), TimerControl.stopPi(c))
+                    if (!runningNow) b.addAction(0, L.t("notif_resume"), TimerControl.timerResumePi(c))
+                    nm.notify(NOTIFICATION_ID, b.build()) }
+                val accum = swp.getLong("sw_accumulated_ms", 0)
+                val st = swp.getLong("sw_last_start_ms", 0)
+                if (st > 0 || accum > 0) {
+                    val el = if (st > 0) accum + (System.currentTimeMillis() - st) else accum
+                    val openS = PendingIntent.getActivity(c, 1003, Intent(c, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        putExtra(MainActivity.EXTRA_OPEN_STOPWATCH, true) },
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                    val b = NotificationCompat.Builder(c, SW_CHANNEL_ID)
+                        .setContentTitle(L.t("time_tab_stopwatch")).setContentText(fmtHms(el))
+                        .setStyle(NotificationCompat.BigTextStyle().bigText(fmtHms(el)))
+                        .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(openS)
+                        .setPriority(NotificationCompat.PRIORITY_DEFAULT).setOngoing(true).setAutoCancel(false)
+                        .setOnlyAlertOnce(true).setSound(null)
+                    if (st > 0) b.addAction(0, L.t("timer_stop"), TimerControl.swStopPi(c))
+                    else { b.addAction(0, L.t("notif_resume"), TimerControl.swResumePi(c))
+                        b.addAction(0, L.t("reset"), TimerControl.swResetPi(c)) }
+                    nm.notify(SW_NOTIFICATION_ID, b.build()) }
+            } catch (e: Exception) { Log.w("TimerFG", "fallback: ${e.message}") } }
+    }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var tickJob: Job? = null
+    private var swTickJob: Job? = null
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val mode = intent?.getStringExtra("mode")
-        // null-intent = перезапуск системой после убийства процесса (START_STICKY);
-        // REBUILD = наш саморестарт после свайпа приложения из недавних
+        // null-intent = перезапуск системой (START_STICKY); REBUILD = саморестарт после свайпа
         if (intent == null || mode == MODE_REBUILD) { rebuildFromPrefs(nm); return START_STICKY }
         when (mode) {
             MODE_TIMER_GONE -> {
                 nm.cancel(NOTIFICATION_ID); tickJob?.cancel(); tickJob = null
-                if (isSwRunning()) { ensureSwChannel(nm); startForeground(SW_NOTIFICATION_ID, buildSwNotif()) }
+                if (isSwActive()) { ensureSwChannel(nm); startForeground(SW_NOTIFICATION_ID, buildSwNotif()); startSwTick(nm) }
                 else stopSelf()
                 return START_STICKY }
             MODE_SW_GONE -> {
-                nm.cancel(SW_NOTIFICATION_ID)
+                nm.cancel(SW_NOTIFICATION_ID); swTickJob?.cancel(); swTickJob = null
                 if (isTimerActive()) showTimerNotif(nm) else stopSelf()
                 return START_STICKY }
-            MODE_SW -> { ensureSwChannel(nm); startForeground(SW_NOTIFICATION_ID, buildSwNotif()); return START_STICKY } }
+            MODE_SW -> {
+                ensureSwChannel(nm)
+                // если таймер уже держит foreground — секундомер просто вторым уведомлением
+                if (isTimerActive()) nm.notify(SW_NOTIFICATION_ID, buildSwNotif())
+                else startForeground(SW_NOTIFICATION_ID, buildSwNotif())
+                startSwTick(nm)
+                return START_STICKY } }
         showTimerNotif(nm)
         return START_STICKY }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
-        // На Transsion-прошивках свайп из недавних убивает процесс вместе с сервисом.
-        // Планируем саморестарт: через ~1.5 с уведомления восстановятся из настроек.
-        if (isTimerActive() || isSwRunning()) {
+        // Свайп из недавних на Transsion убивает процесс вместе с сервисом.
+        // Рестарт ТОЛЬКО точным будильником: неточный не даёт права поднять
+        // foreground-сервис из фона (Android 12+) — поэтому раньше не возвращалось.
+        if (isTimerActive() || isSwActive()) {
             try {
                 val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 1500L,
-                    TimerControl.rebuildPi(applicationContext))
+                val at = System.currentTimeMillis() + 1500L
+                val pi = TimerControl.rebuildPi(applicationContext)
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms())
+                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+                else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
             } catch (_: Exception) {} } }
 
     private fun rebuildFromPrefs(nm: NotificationManager) {
-        val timerActive = isTimerActive()
-        val swRun = isSwRunning()
-        if (timerActive) showTimerNotif(nm)
-        if (swRun) { ensureSwChannel(nm); startForeground(SW_NOTIFICATION_ID, buildSwNotif()) }
-        if (!timerActive && !swRun) {
-            // защита: FG-сервис обязан показать уведомление до остановки
-            ensureSwChannel(nm)
-            try { startForeground(SW_NOTIFICATION_ID, NotificationCompat.Builder(this, SW_CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).build()) } catch (_: Exception) {}
-            stopSelf() } }
+        val timerActive = isTimerActive(); val swActive = isSwActive()
+        when {
+            timerActive && swActive -> { showTimerNotif(nm); ensureSwChannel(nm)
+                nm.notify(SW_NOTIFICATION_ID, buildSwNotif()); startSwTick(nm) }
+            timerActive -> showTimerNotif(nm)
+            swActive -> { ensureSwChannel(nm); startForeground(SW_NOTIFICATION_ID, buildSwNotif()); startSwTick(nm) }
+            else -> {
+                ensureSwChannel(nm)
+                try { startForeground(SW_NOTIFICATION_ID, NotificationCompat.Builder(this, SW_CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).build()) } catch (_: Exception) {}
+                stopSelf() } } }
 
     private fun isTimerActive(): Boolean {
         val p = getSharedPreferences("timer", Context.MODE_PRIVATE)
         return p.getBoolean("timer_overtime_mode", false) ||
-                p.getLong("timer_end_ms", 0) > System.currentTimeMillis() }
-    private fun isSwRunning(): Boolean =
-        getSharedPreferences("stopwatch", Context.MODE_PRIVATE).getLong("sw_last_start_ms", 0) > 0
+                p.getLong("timer_end_ms", 0) > System.currentTimeMillis() ||
+                p.getLong("timer_paused_remaining_ms", 0) > 0 }
+    private fun isSwActive(): Boolean {
+        val p = getSharedPreferences("stopwatch", Context.MODE_PRIVATE)
+        return p.getLong("sw_last_start_ms", 0) > 0 || p.getLong("sw_accumulated_ms", 0) > 0 }
 
     private fun showTimerNotif(nm: NotificationManager) {
-        val ringing = getSharedPreferences("timer", Context.MODE_PRIVATE).getBoolean("timer_overtime_mode", false)
+        val p = getSharedPreferences("timer", Context.MODE_PRIVATE)
+        val ringing = p.getBoolean("timer_overtime_mode", false)
+        val end = p.getLong("timer_end_ms", 0)
+        val pRem = p.getLong("timer_paused_remaining_ms", 0)
         val fsi = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(MainActivity.EXTRA_OPEN_TIMER, true) }
@@ -6307,38 +6405,45 @@ class TimerForegroundService : Service() {
                 .build()
             startForeground(NOTIFICATION_ID, n)
             if (!TimerSoundPlayer.isPlaying) TimerSoundPlayer.start(this, AppSettings.getTimerSoundUri(this))
-            // Приложение силой НЕ открываем: на заблокированном экране его поднимет
-            // fullScreenIntent (как входящий звонок), на разблокированном — heads-up
-            // с кнопками СТОП/+5. Принудительный startActivity и давал «приложение,
-            // которое нельзя свернуть».
-        } else {
-            TimerSoundPlayer.stop()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                if (nm.getNotificationChannel(RUN_CHANNEL_ID) == null) nm.createNotificationChannel(
-                    NotificationChannel(RUN_CHANNEL_ID, L.t("timer_channel"), NotificationManager.IMPORTANCE_DEFAULT).apply {
-                        enableVibration(false); setSound(null, null); setShowBadge(false) }) }
-            startForeground(NOTIFICATION_ID, buildRunningNotif())
-            tickJob?.cancel()
-            tickJob = scope.launch {
-                while (isActive) {
-                    delay(1000L)
-                    val p = getSharedPreferences("timer", Context.MODE_PRIVATE)
-                    if (p.getBoolean("timer_overtime_mode", false) ||
-                        p.getLong("timer_end_ms", 0) <= System.currentTimeMillis()) break
-                    try { nm.notify(NOTIFICATION_ID, buildRunningNotif()) } catch (_: Exception) { break } } }
-        } }
+            // Приложение силой не открываем: заблокированный экран поднимет fullScreenIntent,
+            // разблокированный — heads-up с кнопками.
+            return }
+        TimerSoundPlayer.stop()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (nm.getNotificationChannel(RUN_CHANNEL_ID) == null) nm.createNotificationChannel(
+                NotificationChannel(RUN_CHANNEL_ID, L.t("timer_channel"), NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    enableVibration(false); setSound(null, null); setShowBadge(false) }) }
+        if (end <= System.currentTimeMillis() && pRem > 0) {
+            // пауза: уведомление не исчезает, предлагает «Продолжить» и «Сброс»
+            tickJob?.cancel(); tickJob = null
+            startForeground(NOTIFICATION_ID, NotificationCompat.Builder(this, RUN_CHANNEL_ID)
+                .setContentTitle(L.t("chat_pause")).setContentText(fmtHms(pRem))
+                .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(pi)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT).setOngoing(true).setAutoCancel(false)
+                .setOnlyAlertOnce(true).setSound(null)
+                .addAction(0, L.t("notif_resume"), TimerControl.timerResumePi(this))
+                .addAction(0, L.t("reset"), TimerControl.stopPi(this))
+                .build())
+            return }
+        startForeground(NOTIFICATION_ID, buildRunningNotif())
+        tickJob?.cancel()
+        tickJob = scope.launch {
+            while (isActive) {
+                delay(1000L)
+                val pp = getSharedPreferences("timer", Context.MODE_PRIVATE)
+                if (pp.getBoolean("timer_overtime_mode", false) ||
+                    pp.getLong("timer_end_ms", 0) <= System.currentTimeMillis()) break
+                try { nm.notify(NOTIFICATION_ID, buildRunningNotif()) } catch (_: Exception) { break } } } }
 
     private fun buildRunningNotif(): android.app.Notification {
         val rem = (getSharedPreferences("timer", Context.MODE_PRIVATE)
             .getLong("timer_end_ms", 0) - System.currentTimeMillis()).coerceAtLeast(0)
-        val txt = String.format(Locale.US, "%d:%02d:%02d",
-            rem / 3_600_000, (rem % 3_600_000) / 60_000, (rem % 60_000) / 1000)
         val open = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(MainActivity.EXTRA_OPEN_TIMER, true) }
         val pi = PendingIntent.getActivity(this, 1002, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this, RUN_CHANNEL_ID)
-            .setContentTitle(L.t("widget_cd_title")).setContentText(txt)
+            .setContentTitle(L.t("widget_cd_title")).setContentText(fmtHms(rem))
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(pi)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT).setOngoing(true).setAutoCancel(false)
             .setOnlyAlertOnce(true).setSound(null)
@@ -6351,31 +6456,40 @@ class TimerForegroundService : Service() {
                 NotificationChannel(SW_CHANNEL_ID, L.t("time_tab_stopwatch"), NotificationManager.IMPORTANCE_DEFAULT).apply {
                     enableVibration(false); setSound(null, null); setShowBadge(false) }) } }
 
+    private fun startSwTick(nm: NotificationManager) {
+        swTickJob?.cancel()
+        swTickJob = scope.launch {
+            while (isActive) {
+                delay(1000L)
+                val st = getSharedPreferences("stopwatch", Context.MODE_PRIVATE).getLong("sw_last_start_ms", 0)
+                if (st <= 0) break   // пауза/сброс — уведомление обновил обработчик команды
+                try { nm.notify(SW_NOTIFICATION_ID, buildSwNotif()) } catch (_: Exception) { break } } } }
+
     private fun buildSwNotif(): android.app.Notification {
         val p = getSharedPreferences("stopwatch", Context.MODE_PRIVATE)
         val accum = p.getLong("sw_accumulated_ms", 0L)
         val st = p.getLong("sw_last_start_ms", 0L)
-        val base = if (st > 0) st - accum else System.currentTimeMillis() - accum
+        val el = if (st > 0) accum + (System.currentTimeMillis() - st) else accum
         val open = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(MainActivity.EXTRA_OPEN_STOPWATCH, true) }
         val pi = PendingIntent.getActivity(this, 1003, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        return NotificationCompat.Builder(this, SW_CHANNEL_ID)
-            .setContentTitle(L.t("time_tab_stopwatch"))
+        val b = NotificationCompat.Builder(this, SW_CHANNEL_ID)
+            .setContentTitle(L.t("time_tab_stopwatch")).setContentText(fmtHms(el))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(fmtHms(el)))
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(pi)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT).setOngoing(true).setAutoCancel(false)
             .setOnlyAlertOnce(true).setSound(null)
-            .setShowWhen(true).setWhen(base)
-            .setUsesChronometer(true)
-            .addAction(0, L.t("timer_stop"), TimerControl.swStopPi(this))
-            .build() }
+        if (st > 0) b.addAction(0, L.t("timer_stop"), TimerControl.swStopPi(this))
+        else { b.addAction(0, L.t("notif_resume"), TimerControl.swResumePi(this))
+            b.addAction(0, L.t("reset"), TimerControl.swResetPi(this)) }
+        return b.build() }
 
     override fun onDestroy() {
-        tickJob?.cancel(); scope.cancel()
+        tickJob?.cancel(); swTickJob?.cancel(); scope.cancel()
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(NOTIFICATION_ID); nm.cancel(SW_NOTIFICATION_ID)
-        TimerSoundPlayer.stop(); super.onDestroy() } }
-@Composable
+        TimerSoundPlayer.stop(); super.onDestroy() } }@Composable
 fun CalendarScreen() {
     val context = LocalContext.current
     val today = remember { Calendar.getInstance() }
@@ -9828,24 +9942,42 @@ object TimerControl {
     const val ACTION_STOP = "com.example.universalforchp.TIMER_STOP"
     const val ACTION_ADD5 = "com.example.universalforchp.TIMER_ADD5"
     const val ACTION_SW_STOP = "com.example.universalforchp.SW_STOP"
+    const val ACTION_TIMER_RESUME = "com.example.universalforchp.TIMER_RESUME"
+    const val ACTION_SW_RESUME = "com.example.universalforchp.SW_RESUME"
+    const val ACTION_SW_RESET = "com.example.universalforchp.SW_RESET"
     const val ACTION_REBUILD = "com.example.universalforchp.TIMER_REBUILD"
-    fun stopPi(c: Context): PendingIntent = PendingIntent.getBroadcast(c, 4243,
-        Intent(c, TimerReceiver::class.java).setAction(ACTION_STOP),
+    private fun pi(c: Context, code: Int, action: String): PendingIntent = PendingIntent.getBroadcast(c, code,
+        Intent(c, TimerReceiver::class.java).setAction(action),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-    fun add5Pi(c: Context): PendingIntent = PendingIntent.getBroadcast(c, 4244,
-        Intent(c, TimerReceiver::class.java).setAction(ACTION_ADD5),
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-    fun swStopPi(c: Context): PendingIntent = PendingIntent.getBroadcast(c, 4245,
-        Intent(c, TimerReceiver::class.java).setAction(ACTION_SW_STOP),
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-    fun rebuildPi(c: Context): PendingIntent = PendingIntent.getBroadcast(c, 4246,
-        Intent(c, TimerReceiver::class.java).setAction(ACTION_REBUILD),
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    fun stopPi(c: Context) = pi(c, 4243, ACTION_STOP)
+    fun add5Pi(c: Context) = pi(c, 4244, ACTION_ADD5)
+    fun swStopPi(c: Context) = pi(c, 4245, ACTION_SW_STOP)
+    fun rebuildPi(c: Context) = pi(c, 4246, ACTION_REBUILD)
+    fun timerResumePi(c: Context) = pi(c, 4247, ACTION_TIMER_RESUME)
+    fun swResumePi(c: Context) = pi(c, 4248, ACTION_SW_RESUME)
+    fun swResetPi(c: Context) = pi(c, 4249, ACTION_SW_RESET)
+    fun resumeTimer(c: Context) {
+        val p = c.getSharedPreferences("timer", Context.MODE_PRIVATE)
+        val r = p.getLong("timer_paused_remaining_ms", 0)
+        if (r <= 0) return
+        p.edit().putLong("timer_end_ms", System.currentTimeMillis() + r).putLong("timer_paused_remaining_ms", 0)
+            .putLong("timer_total_ms", r).putBoolean("timer_overtime_mode", false).putLong("timer_finished_at", 0).apply()
+        TimerScheduler.schedule(c, r)
+        TimerForegroundService.start(c) }
     fun swPause(c: Context) {
         val p = c.getSharedPreferences("stopwatch", Context.MODE_PRIVATE)
         val a = p.getLong("sw_accumulated_ms", 0); val st = p.getLong("sw_last_start_ms", 0)
         if (st > 0) p.edit().putLong("sw_accumulated_ms", a + (System.currentTimeMillis() - st))
             .putLong("sw_last_start_ms", 0).apply()
+        TimerForegroundService.startSw(c) }   // остаётся уведомление паузы с «Продолжить»
+    fun swResume(c: Context) {
+        val p = c.getSharedPreferences("stopwatch", Context.MODE_PRIVATE)
+        if (p.getLong("sw_accumulated_ms", 0) <= 0) return
+        p.edit().putLong("sw_last_start_ms", System.currentTimeMillis()).apply()
+        TimerForegroundService.startSw(c) }
+    fun swReset(c: Context) {
+        c.getSharedPreferences("stopwatch", Context.MODE_PRIVATE).edit()
+            .putLong("sw_accumulated_ms", 0).putLong("sw_last_start_ms", 0).apply()
         TimerForegroundService.stopSw(c) }
     fun stopAll(c: Context) {
         TimerScheduler.cancel(c); TimerSoundPlayer.stop(); TimerForegroundService.stop(c)
@@ -9854,17 +9986,25 @@ object TimerControl {
             .putBoolean("timer_overtime_mode", false).putLong("timer_finished_at", 0).apply()
         MainActivity.pendingTimerFlow.value = false } }
 
-
 class TimerReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == TimerControl.ACTION_STOP) { TimerControl.stopAll(context); return }
         if (intent.action == TimerControl.ACTION_SW_STOP) { TimerControl.swPause(context); return }
+        if (intent.action == TimerControl.ACTION_TIMER_RESUME) { TimerControl.resumeTimer(context); return }
+        if (intent.action == TimerControl.ACTION_SW_RESUME) { TimerControl.swResume(context); return }
+        if (intent.action == TimerControl.ACTION_SW_RESET) { TimerControl.swReset(context); return }
         if (intent.action == TimerControl.ACTION_REBUILD) {
             val tp = context.getSharedPreferences("timer", Context.MODE_PRIVATE)
             val timerActive = tp.getBoolean("timer_overtime_mode", false) ||
-                    tp.getLong("timer_end_ms", 0) > System.currentTimeMillis()
-            val swRun = context.getSharedPreferences("stopwatch", Context.MODE_PRIVATE).getLong("sw_last_start_ms", 0) > 0
-            if (timerActive || swRun) TimerForegroundService.startRebuild(context)
+                    tp.getLong("timer_end_ms", 0) > System.currentTimeMillis() ||
+                    tp.getLong("timer_paused_remaining_ms", 0) > 0
+            val swp = context.getSharedPreferences("stopwatch", Context.MODE_PRIVATE)
+            val swActive = swp.getLong("sw_last_start_ms", 0) > 0 || swp.getLong("sw_accumulated_ms", 0) > 0
+            if (timerActive || swActive) {
+                // точный будильник даёт право поднять FGS; если не дали — рисуем уведомления напрямую
+                if (!TimerForegroundService.startRebuild(context))
+                    TimerForegroundService.postFallbackNotifications(context)
+            }
             return }
         if (intent.action == TimerControl.ACTION_ADD5) {
             val p = context.getSharedPreferences("timer", Context.MODE_PRIVATE)
@@ -9920,7 +10060,7 @@ fun TimerScreen() {
             e > now -> { running = true; rem = e - now; update(rem); TimerForegroundService.start(context) }
             e in 1..now -> { prefs.edit().putLong("timer_end_ms", 0).putBoolean("timer_overtime_mode", true)
                 .putLong("timer_finished_at", e).apply(); overtime = true; overtimeMs = now - e; TimerForegroundService.start(context) }
-            pRem > 0 -> { paused = true; rem = pRem; update(pRem) } } }
+            pRem > 0 -> { paused = true; rem = pRem; update(pRem); TimerForegroundService.start(context) } } }
     LaunchedEffect(running) {
         while (running) {
             val e = prefs.getLong("timer_end_ms", 0)
@@ -9942,6 +10082,10 @@ fun TimerScreen() {
             else { total = 0L; rem = 0L; h = 0; m = 0; s = 0 }
             break }
         overtimeMs = (System.currentTimeMillis() - fin).coerceAtLeast(0); delay(200) } }
+    LaunchedEffect(paused) { while (paused) { delay(700)
+        if (prefs.getLong("timer_end_ms", 0) > System.currentTimeMillis()) {
+            // возобновлён из уведомления — синхронизируем экран
+            paused = false; running = true; total = prefs.getLong("timer_total_ms", total); break } } }
     fun start() { val d = (h * 3600L + m * 60L + s) * 1000L; if (d <= 0) return
         prefs.edit().putLong("timer_end_ms", System.currentTimeMillis() + d).putLong("timer_paused_remaining_ms", 0)
             .putLong("timer_total_ms", d).putBoolean("timer_overtime_mode", false).putLong("timer_finished_at", 0).apply()
@@ -9949,7 +10093,7 @@ fun TimerScreen() {
         TimerForegroundService.start(context) }
     fun pause() { val e = prefs.getLong("timer_end_ms", 0); val r = (e - System.currentTimeMillis()).coerceAtLeast(0)
         prefs.edit().putLong("timer_end_ms", 0).putLong("timer_paused_remaining_ms", r).apply()
-        TimerScheduler.cancel(context); TimerForegroundService.stop(context); running = false; paused = true; rem = r; update(r) }
+        TimerScheduler.cancel(context); TimerForegroundService.start(context); running = false; paused = true; rem = r; update(r) }
     fun resume() { val r = prefs.getLong("timer_paused_remaining_ms", 0)
         val picked = (h * 3600L + m * 60L + s) * 1000L
         // если во время паузы значения изменили — стартуем с них, иначе продолжаем с остатка
@@ -10044,7 +10188,7 @@ fun TimerUnitInput(label: String, value: Int, max: Int, onValueChange: (Int) -> 
     var focused by remember { mutableStateOf(false) }
     LaunchedEffect(value, focused) { if (!focused) text = value.coerceIn(0, max).toString().padStart(2,'0') }
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, fontSize = 24.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Serif, color = MaterialTheme.colorScheme.onBackground, modifier = Modifier.weight(1f))
+        Text(label, fontSize = 26.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Serif, color = MaterialTheme.colorScheme.onBackground, modifier = Modifier.weight(1f))
         IconButton(onClick = { onValueChange((value - 1).coerceAtLeast(0)) }, enabled = value > 0, modifier = Modifier.size(40.dp)) {
             Text("-", fontSize = 24.sp, fontWeight = FontWeight.Bold)
         }
@@ -10067,16 +10211,19 @@ fun StopwatchScreen() {
     fun upd(t: Long) { val tt = t / 1000; ms = ((t % 1000) / 10).toInt().coerceIn(0, 99); s = (tt % 60).toInt()
         m = ((tt / 60) % 60).toInt(); h = ((tt / 3600) % 24).toInt(); d = (tt / 86400).toInt() }
     LaunchedEffect(Unit) { val t = calc(); hasV = t > 0; upd(t); running = prefs.getLong("sw_last_start_ms", 0) > 0
-        if (running) TimerForegroundService.startSw(context) }   // вернуть уведомление после перезапуска приложения
+        if (running || prefs.getLong("sw_accumulated_ms", 0) > 0) TimerForegroundService.startSw(context) }   // вернуть уведомление после перезапуска приложения (в т.ч. на паузе)
     LaunchedEffect(running) { while (running) {
         if (prefs.getLong("sw_last_start_ms", 0) <= 0L) { running = false; upd(calc()); break }  // остановлен из уведомления
         hasV = calc() > 0; upd(calc()); delay(10) } }
+    LaunchedEffect(running, hasV) { while (!running && hasV) { delay(700)
+        if (prefs.getLong("sw_last_start_ms", 0) > 0) { running = true; break }   // возобновлён из уведомления
+        if (calc() <= 0) { hasV = false; upd(0); break } } }                        // сброшен из уведомления
     fun start() { prefs.edit().putLong("sw_accumulated_ms", prefs.getLong("sw_accumulated_ms", 0)).putLong("sw_last_start_ms", System.currentTimeMillis()).apply()
         running = true; hasV = true; TimerForegroundService.startSw(context) }
     fun pause() { val a = prefs.getLong("sw_accumulated_ms", 0); val st = prefs.getLong("sw_last_start_ms", 0)
         val na = if (st > 0) a + (System.currentTimeMillis() - st) else a
         prefs.edit().putLong("sw_accumulated_ms", na).putLong("sw_last_start_ms", 0).apply(); running = false; upd(na)
-        TimerForegroundService.stopSw(context) }
+        TimerForegroundService.startSw(context) }   // уведомление остаётся с кнопкой «Продолжить»
     fun reset() { prefs.edit().putLong("sw_accumulated_ms", 0).putLong("sw_last_start_ms", 0).apply(); running = false; hasV = false; upd(0)
         TimerForegroundService.stopSw(context) }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
@@ -11810,6 +11957,19 @@ class WiFiDirectManager(private val context: Context) {
             return
         }
 
+        // Страховка от вечной крутилки: если за 45 секунд попытка не дошла ни до
+        // группы, ни до сокетов, ни до ошибки — сбрасываем состояние и даём
+        // пользователю нажать ещё раз (иначе isConnecting зависнет навсегда).
+        connectTimeout?.let { Handler(Looper.getMainLooper()).removeCallbacks(it) }
+        connectTimeout = Runnable {
+            if (_activeTargetMac.value == mac && !socketsReady.value && !_isConnected.value && !userDisconnect) {
+                updateStatus(L.t("wifi_status_group_timeout"))
+                _activeTargetMac.value = null
+                _gaveUp.value = true
+            }
+        }
+        Handler(Looper.getMainLooper()).postDelayed(connectTimeout!!, 45_000L)
+
         userDisconnect = false
         autoPaused = false
         _gaveUp.value = false
@@ -12506,7 +12666,12 @@ fun SignalBars(level: Int, modifier: Modifier = Modifier) {
 fun BackupCommunicationScreen() {
     val context = LocalContext.current
     var mgrTick by remember { mutableStateOf(0) }
-    val mgr = remember(mgrTick) { BackupServiceHolder.init(context); BackupServiceHolder.getManager() }
+    val mgr = remember(mgrTick) {
+        // init только если фоновый приём включён: иначе экран воскрешал бы
+        // приёмный сервер и кнопка «Отключить» теряла смысл
+        if (AppSettings.isBackupServiceEnabled(context)) BackupServiceHolder.init(context)
+        BackupServiceHolder.getManager()
+    }
     LaunchedEffect(Unit) {
         if (AppSettings.isBackupServiceEnabled(context)) BackupCommunicationService.start(context)
     }
@@ -12678,7 +12843,15 @@ fun BackupCommunicationScreen() {
                     )
                     Spacer(Modifier.weight(1f))
                     Button(
-                        onClick = { context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) },
+                        onClick = {
+                            if (mgr == null) {
+                                // Резервная связь выключена — включаем прямо отсюда
+                                AppSettings.setBackupServiceEnabled(context, true)
+                                BackupServiceHolder.init(context)
+                                BackupCommunicationService.start(context)
+                                mgrTick++
+                            } else context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+                        },
                         modifier = Modifier.height(36.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.primary,
@@ -12725,10 +12898,9 @@ fun BackupCommunicationScreen() {
         Button(onClick = {
             mgr?.disconnect()                                  // рвём текущее соединение
             AppSettings.setBackupServiceEnabled(context, false) // чтобы сервис/onResume не подняли заново
-            BackupCommunicationService.stop(context)            // убиваем foreground-сервис и его 30-сек цикл
             BackupServiceHolder.shutdown()                      // cleanup(): гасим поиск, receiver, scope
-            BackupServiceHolder.init(context)                   // сразу создаём живой менеджер — экран не умирает
-            mgrTick++                                           // переключаем экран на новый экземпляр
+            BackupCommunicationService.stop(context)            // останавливаем foreground-сервис и его маячок
+            mgrTick++                                           // экран переключится в состояние «выключено»
             Toast.makeText(context, L.t("backup_fg_off_toast"), Toast.LENGTH_SHORT).show()
         }, modifier = Modifier.fillMaxWidth().height(52.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Color.Red, contentColor = Color.White)) { Text(L.t("bk_disconnect"), fontSize = 16.sp) }
@@ -12772,6 +12944,9 @@ fun BackupCommunicationScreen() {
                                 BackupServiceHolder.openChat(context, ch.id)
                             } else if (!isConnecting) {
                                 mgr?.connect(d)
+                            } else {
+                                // повторный тап по «подключающемуся» устройству — отмена зависшей попытки
+                                mgr?.retryConnection()
                             }
                         },
                         elevation = CardDefaults.cardElevation(2.dp)
