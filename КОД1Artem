@@ -9596,7 +9596,7 @@ fun AlarmScreen() {
                     items(alarms) { a -> Card(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text("${a.hour.toString().padStart(2,'0')}:${a.minute.toString().padStart(2,'0')}", fontSize = 24.sp)
+                                Text("${a.hour.toString().padStart(2,'0')}:${a.minute.toString().padStart(2,'0')}", fontSize = 34.sp, fontWeight = FontWeight.Bold)
                                 Text(a.description.ifBlank { L.t("alarm_no_desc") }, fontSize = 14.sp, color = Color.Gray)
                                 Text(fmtRemain(a, nowTick), fontSize = 13.sp, fontWeight = FontWeight.Medium,
                                     color = if (a.isEnabled) Color(0xFF00897B) else Color.Gray)
@@ -11447,7 +11447,29 @@ class WiFiDirectManager(private val context: Context) {
         ) == PackageManager.PERMISSION_GRANTED
 
     private val peerListListener = WifiP2pManager.PeerListListener { pl ->
-        val newList = pl.deviceList.toList()
+        val raw = pl.deviceList.toList()
+        // Одно устройство часто приходит дважды: по постоянному P2P-MAC и по MAC
+        // владельца группы. В списке это «модель + Подключиться» (фантом, крутит
+        // reconnect) и «имя + Чат». Склеиваем дубли при признаке одного устройства.
+        val connMac = _connectedPeerMac.value
+        val lastAddr = ChatStorage.loadLastDevice(context)
+        val groups = LinkedHashMap<String, MutableList<WifiP2pDevice>>()
+        for (d in raw) {
+            val nm = d.deviceName?.takeIf {
+                it.isNotBlank() && !looksLikeAddress(it) &&
+                        it != L.t("phone_word") && it != L.t("peer_word")
+            }
+            val key = nm ?: ("\u0000" + d.deviceAddress)   // без внятного имени не склеиваем
+            groups.getOrPut(key) { mutableListOf() }.add(d)
+        }
+        val newList = groups.values.flatMap { group ->
+            if (group.size == 1) group
+            else {
+                val primary = group.find { connMac != null && it.deviceAddress == connMac }
+                    ?: group.find { lastAddr != null && it.deviceAddress == lastAddr }
+                if (primary != null) listOf(primary) else group   // нет признака — не теряем устройство
+            }
+        }
         // Не затираем непустой список пустым — это бывает временный «пустой» снапшот,
         // особенно когда собеседник сделал removeGroup. Иначе весь UI моргает.
         if (newList.isNotEmpty() || _devices.value.isEmpty() || !_socketsReady.value) {
@@ -14850,32 +14872,4 @@ fun ChatScreenSimple(
     zoomImage?.let { p ->
         ZoomImageDialog(path = p, onDismiss = { zoomImage = null })
     }
-}
-
-
-
-private fun formatCountdownWidgetText(diffMs: Long, daysWord: String): String {
-    val diff = diffMs.coerceAtLeast(0L)
-    val days = diff / 86_400_000L
-    val withinDay = diff % 86_400_000L
-    val h = withinDay / 3_600_000L
-    val m = (withinDay % 3_600_000L) / 60_000L
-    val s = (withinDay % 60_000L) / 1000L
-
-    val wDays = if (daysWord.isNotBlank()) daysWord else L.t("widget_days_short")
-    val wH = L.t("widget_hours_short")
-    val wM = L.t("widget_minutes_short")
-    val wS = L.t("widget_seconds_short")
-
-    val sb = StringBuilder()
-    if (days > 0L) {
-        sb.append(days).append('\u00A0').append(wDays)
-        sb.append('\u00A0').append('\u00A0')
-    }
-    sb.append("%02d\u00A0%s".format(h, wH))
-    sb.append('\u00A0').append('\u00A0')
-    sb.append("%02d\u00A0%s".format(m, wM))
-    sb.append('\u00A0').append('\u00A0')
-    sb.append("%02d\u00A0%s".format(s, wS))
-    return sb.toString()
 }
