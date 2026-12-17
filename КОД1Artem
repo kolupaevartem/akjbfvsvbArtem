@@ -470,6 +470,19 @@ object HolidayNotifier {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+    /** Отменяет все запланированные напоминания (для импорта/очистки данных). */
+    fun cancelAll(c: Context) {
+        val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val cancelIntent = Intent(c, HolidayReminderReceiver::class.java).apply { action = "HOLIDAY_REMIND" }
+        p(c).getStringSet(CODES, emptySet())?.forEach { old ->
+            val rc = old.toIntOrNull() ?: return@forEach
+            try {
+                val pi = PendingIntent.getBroadcast(c, rc, cancelIntent,
+                    PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)
+                if (pi != null) am.cancel(pi)
+            } catch (_: Exception) {}
+        }
+    }
     fun rescheduleAll(c: Context) {
         val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val cancelIntent = Intent(c, HolidayReminderReceiver::class.java).apply { action = "HOLIDAY_REMIND" }
@@ -977,6 +990,8 @@ object L {
             "interval_45m" to "Каждые 45 мин",
             "interval_1h" to "Каждые 1 час", "interval_2h" to "Каждые 2 часа",
             "interval_6h" to "Каждые 6 часов",
+            "beacon_interval" to "Интервал фонового маячка",
+            "beacon_info" to "Как часто телефон сигнализирует о присутствии в фоне, чтобы быть видным в списках устройств. Работает и при выключённом экране. Меньше интервал — быстрее видно, выше расход батареи.",
             "size_b" to "%d Б", "size_kb" to "%.1f КБ", "size_mb" to "%.1f МБ",
             "wifi_status_server_listening" to "server: LISTENING on %d",
             "app" to "Универсал для ЧП", "calc" to "Калькулятор", "notes" to "Заметки",
@@ -1389,6 +1404,8 @@ object L {
             "interval_45m" to "Every 45 min",
             "interval_1h" to "Every 1 hour", "interval_2h" to "Every 2 hours",
             "interval_6h" to "Every 6 hours",
+            "beacon_interval" to "Background beacon interval",
+            "beacon_info" to "How often the phone signals its presence in the background to appear in device lists. Works with the screen off. Shorter interval — visible faster, higher battery drain.",
             "size_b" to "%d B", "size_kb" to "%.1f KB", "size_mb" to "%.1f MB",
             "wifi_status_server_listening" to "server: LISTENING on %d",
             "app" to "Universal for EP", "calc" to "Calculator", "notes" to "Notes",
@@ -1801,6 +1818,8 @@ object L {
             "interval_45m" to "Кожныя 45 хв",
             "interval_1h" to "Кожную 1 гадзіну", "interval_2h" to "Кожныя 2 гадзіны",
             "interval_6h" to "Кожныя 6 гадзін",
+            "beacon_interval" to "Інтэрвал фонавага маячка",
+            "beacon_info" to "Як часта тэлефон сігналізуе аб прысутнасці ў фоне, каб быць бачным у спісах прылад. Працуе і пры выключаным экране. Меншы інтэрвал — хутчэй бачна, большы расход батарэі.",
             "size_b" to "%d Б", "size_kb" to "%.1f КБ", "size_mb" to "%.1f МБ",
             "wifi_status_server_listening" to "server: LISTENING on %d",
             "app" to "Універсал для ЧП", "calc" to "Калькулятар", "notes" to "Нататкі",
@@ -2213,6 +2232,8 @@ object L {
             "interval_45m" to "Кожні 45 хв",
             "interval_1h" to "Кожну 1 годину", "interval_2h" to "Кожні 2 години",
             "interval_6h" to "Кожні 6 годин",
+            "beacon_interval" to "Інтервал фонового маячка",
+            "beacon_info" to "Як часто телефон сигналізує про присутність у фоні, щоб бути видимим у списках пристроїв. Працює і з вимкненим екраном. Менший інтервал — швидше видно, більші витрати батареї.",
             "size_b" to "%d Б", "size_kb" to "%.1f КБ", "size_mb" to "%.1f МБ",
             "wifi_status_server_listening" to "server: LISTENING on %d",
             "app" to "Універсал для ЧП", "calc" to "Калькулятор", "notes" to "Нотатки",
@@ -2625,6 +2646,8 @@ object L {
             "interval_45m" to "Әр 45 мин",
             "interval_1h" to "Әр 1 сағат", "interval_2h" to "Әр 2 сағат",
             "interval_6h" to "Әр 6 сағат",
+            "beacon_interval" to "Фондық маяқша аралығы",
+            "beacon_info" to "Телефонның құрылғылар тізімінде көрінуі үшін фондық режимде қаншалықты жиі сигнал беруі. Экран өшірулі кезде де жұмыс істейді. Аз аралық — тез көрінеді, батарея шығыны жоғары.",
             "size_b" to "%d Б", "size_kb" to "%.1f КБ", "size_mb" to "%.1f МБ",
             "wifi_status_server_listening" to "server: LISTENING on %d",
             "app" to "ЧП үшін универсал", "calc" to "Калькулятор", "notes" to "Жазбалар",
@@ -3037,6 +3060,8 @@ object L {
             "interval_45m" to "Har 45 daq",
             "interval_1h" to "Har 1 soat", "interval_2h" to "Har 2 soat",
             "interval_6h" to "Har 6 soat",
+            "beacon_interval" to "Fon signalining oralig'i",
+            "beacon_info" to "Telefon qurilmalar ro'yxatida ko'rinishi uchun fonda qanchalik tez-tez signal berishi. Ekran o'chiq bo'lganda ham ishlaydi. Kamroq oraliq — tezroq ko'rinadi, batareya sarfi yuqori.",
             "size_b" to "%d B", "size_kb" to "%.1f KB", "size_mb" to "%.1f MB",
             "wifi_status_server_listening" to "server: LISTENING on %d",
             "app" to "ChP uchun universal", "calc" to "Kalkulyator", "notes" to "Eslatmalar",
@@ -3321,6 +3346,15 @@ object AppSettings {
     )
 
     val CHUNK_SIZE_OPTIONS = listOf(4, 8, 16)
+
+    // Маячок присутствия в фоне: ключи переводов переиспользованы, числа — данные
+    private val BEACON_INTERVAL_KEYS = listOf(
+        "interval_5s", "interval_30s", "interval_1m", "interval_2m", "interval_5m"
+    )
+    val BEACON_INTERVAL_MILLIS = listOf(5_000L, 30_000L, 60_000L, 120_000L, 300_000L)
+    fun beaconIntervalOptions(): List<String> = BEACON_INTERVAL_KEYS.map { L.t(it) }
+    fun getBeaconIntervalIndex(ctx: Context) = prefs(ctx).getInt("beacon_interval_index", 1)
+    fun setBeaconIntervalIndex(ctx: Context, v: Int) { prefs(ctx).edit().putInt("beacon_interval_index", v).apply() }
 
     /** Локализованные списки для UI — собираются заново при каждом вызове. */
     fun updateIntervalOptions(): List<String> = UPDATE_INTERVAL_KEYS.map { L.t(it) }
@@ -6065,10 +6099,12 @@ class BackupCommunicationService : Service() {
         } catch (_: Exception) {}
         serviceScope.launch { powerSaveLoop() }
 
-        // Периодически проверяем и восстанавливаем Wi-Fi Direct
+        // Периодически проверяем и восстанавливаем Wi-Fi Direct (маячок присутствия).
+        // Интервал читаем каждый цикл — смена настройки действует без перезапуска сервиса.
         serviceScope.launch {
             while (isActive) {
-                delay(30_000L)
+                val idx = AppSettings.getBeaconIntervalIndex(this@BackupCommunicationService)
+                delay(AppSettings.BEACON_INTERVAL_MILLIS.getOrNull(idx) ?: 30_000L)
                 try {
                     BackupServiceHolder.getManager()?.ensureWifiAndDiscovery()
                 } catch (e: Exception) {
@@ -6113,22 +6149,12 @@ class BackupCommunicationService : Service() {
         super.onDestroy() }
 
     private suspend fun powerSaveLoop() {
-        val ctx = this@BackupCommunicationService
         while (true) {
             delay(30_000L)
-
-            var shouldPause = false
-            if (AppSettings.isBackupScreenOnOnly(ctx)) {
-                val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
-                if (!pm.isInteractive) shouldPause = true
-            }
-
-            if (shouldPause) {
-                try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
-                BackupServiceHolder.pauseBackground()
-                continue
-            }
-
+            // Маячок присутствия работает всегда, пока служба включена — в том числе
+            // при выключенном экране. PARTIAL_WAKE_LOCK не даёт Doze заморозить цикл.
+            // Настройка «только при включённом экране» больше не глушит Wi-Fi Direct:
+            // иначе телефон пропадал из списков и рвал активный чат при погасшем экране.
             try { wakeLock?.acquire(10 * 60 * 1000L) } catch (_: Exception) {}
             BackupServiceHolder.resumeBackground()
         }
@@ -6182,39 +6208,86 @@ class AlarmForegroundService : Service() {
 
 class TimerForegroundService : Service() {
     companion object {
-        private const val CHANNEL_ID = "timer_channel"
+        private const val CHANNEL_ID = "timer_channel"          // время вышло — звенит
+        private const val RUN_CHANNEL_ID = "timer_run_channel"  // идёт отсчёт — тихий
         private const val NOTIFICATION_ID = 1002
         fun start(context: Context) {
             val i = Intent(context, TimerForegroundService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(i)
             else context.startService(i) }
         fun stop(context: Context) { context.stopService(Intent(context, TimerForegroundService::class.java)) } }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var tickJob: Job? = null
+    @Volatile private var destroyed = false
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, L.t("timer_channel"), NotificationManager.IMPORTANCE_HIGH).apply {
-                    enableVibration(true); setSound(null, null)
-                    lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC; setShowBadge(true) }) }
+        // Режим берём из настроек: overtime_mode=true — время вышло (звук, вибрация, кнопки);
+        // false — отсчёт идёт (тихое уведомление с остатком времени, звука нет)
+        val ringing = getSharedPreferences("timer", Context.MODE_PRIVATE)
+            .getBoolean("timer_overtime_mode", false)
+        tickJob?.cancel(); tickJob = null
+        destroyed = false
         val fsi = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(MainActivity.EXTRA_OPEN_TIMER, true) }
         val pi = PendingIntent.getActivity(this, 1002, fsi, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val n = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(L.t("timer_channel")).setContentText(L.t("timer_notif_text"))
-            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(pi).setFullScreenIntent(pi, true)
-            .setPriority(NotificationCompat.PRIORITY_MAX).setCategory(NotificationCompat.CATEGORY_ALARM)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC).setOngoing(true).setAutoCancel(false)
-            .setSound(null).setVibrate(longArrayOf(0, 800, 400, 800, 400))
-            .addAction(0, L.t("timer_stop"), TimerControl.stopPi(this))
-            .addAction(0, "+5 " + L.t("timer_minutes"), TimerControl.add5Pi(this))
-            .build()
-        startForeground(NOTIFICATION_ID, n)
-        if (!TimerSoundPlayer.isPlaying) TimerSoundPlayer.start(this, AppSettings.getTimerSoundUri(this))
-        try { startActivity(fsi) } catch (e: Exception) { Log.w("TimerFG", "startActivity failed: ${e.message}") }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (ringing) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                nm.createNotificationChannel(
+                    NotificationChannel(CHANNEL_ID, L.t("timer_channel"), NotificationManager.IMPORTANCE_HIGH).apply {
+                        enableVibration(true); setSound(null, null)
+                        lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC; setShowBadge(true) }) }
+            val n = NotificationCompat.Builder(this, CHANNEL_ID)
+                .setContentTitle(L.t("timer_channel")).setContentText(L.t("timer_notif_text"))
+                .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(pi).setFullScreenIntent(pi, true)
+                .setPriority(NotificationCompat.PRIORITY_MAX).setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC).setOngoing(true).setAutoCancel(false)
+                .setSound(null).setVibrate(longArrayOf(0, 800, 400, 800, 400))
+                .addAction(0, L.t("timer_stop"), TimerControl.stopPi(this))
+                .addAction(0, "+5 " + L.t("timer_minutes"), TimerControl.add5Pi(this))
+                .build()
+            startForeground(NOTIFICATION_ID, n)
+            if (!TimerSoundPlayer.isPlaying) TimerSoundPlayer.start(this, AppSettings.getTimerSoundUri(this))
+            try { startActivity(fsi) } catch (e: Exception) { Log.w("TimerFG", "startActivity failed: ${e.message}") }
+        } else {
+            TimerSoundPlayer.stop()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (nm.getNotificationChannel(RUN_CHANNEL_ID) == null) nm.createNotificationChannel(
+                    NotificationChannel(RUN_CHANNEL_ID, L.t("timer_channel"), NotificationManager.IMPORTANCE_LOW).apply {
+                        setSound(null, null); setShowBadge(false) }) }
+            startForeground(NOTIFICATION_ID, buildRunningNotif())
+            // обновляем остаток времени в уведомлении каждую секунду
+            tickJob = scope.launch {
+                while (isActive && !destroyed) {
+                    delay(1000L)
+                    val p = getSharedPreferences("timer", Context.MODE_PRIVATE)
+                    if (destroyed || p.getBoolean("timer_overtime_mode", false)) break
+                    nm.notify(NOTIFICATION_ID, buildRunningNotif())
+                } }
+        }
         return START_NOT_STICKY }
-    override fun onDestroy() { TimerSoundPlayer.stop(); super.onDestroy() } }
+    private fun buildRunningNotif(): android.app.Notification {
+        val rem = (getSharedPreferences("timer", Context.MODE_PRIVATE)
+            .getLong("timer_end_ms", 0) - System.currentTimeMillis()).coerceAtLeast(0)
+        val txt = if (rem > 0) String.format(Locale.US, "%d:%02d:%02d",
+            rem / 3_600_000, (rem % 3_600_000) / 60_000, (rem % 60_000) / 1000)
+        else L.t("widget_cd_title")
+        val open = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra(MainActivity.EXTRA_OPEN_TIMER, true) }
+        val pi = PendingIntent.getActivity(this, 1002, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        return NotificationCompat.Builder(this, RUN_CHANNEL_ID)
+            .setContentTitle(L.t("widget_cd_title")).setContentText(txt)
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentIntent(pi)
+            .setPriority(NotificationCompat.PRIORITY_LOW).setOngoing(true).setAutoCancel(false)
+            .setSound(null)
+            .addAction(0, L.t("timer_stop"), TimerControl.stopPi(this))
+            .build() }
+    override fun onDestroy() {
+        destroyed = true; tickJob?.cancel(); scope.cancel()
+        NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID)
+        TimerSoundPlayer.stop(); super.onDestroy() } }
 
 
 @Composable
@@ -9682,6 +9755,7 @@ class TimerReceiver : BroadcastReceiver() {
             TimerSoundPlayer.stop()
             TimerScheduler.schedule(context, 5 * 60_000L)
             MainActivity.pendingTimerFlow.value = false
+            TimerForegroundService.start(context)   // уведомление вернётся в режим «идёт отсчёт»
             return }
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         @Suppress("DEPRECATION")
@@ -10075,7 +10149,7 @@ fun SettingsScreen() {
     var backupServiceEnabled by remember { mutableStateOf(AppSettings.isBackupServiceEnabled(context)) }
     var updateIntervalIdx by remember { mutableStateOf(AppSettings.getUpdateIntervalIndex(context)) }
     var checkIntervalIdx by remember { mutableStateOf(AppSettings.getCheckIntervalIndex(context)) }
-    var backupScreenOnOnly by remember { mutableStateOf(AppSettings.isBackupScreenOnOnly(context)) }
+    var beaconIntervalIdx by remember { mutableStateOf(AppSettings.getBeaconIntervalIndex(context)) }
     var chunkSizeKb by remember { mutableStateOf(AppSettings.getChunkSizeKb(context)) }
     var autoSaveReceived by remember { mutableStateOf(AppSettings.isAutoSaveReceivedFiles(context)) }
     var msgVibrate by remember { mutableStateOf(AppSettings.isMessageVibrate(context)) }
@@ -10141,6 +10215,7 @@ fun SettingsScreen() {
                 apOld.getString("alarm_ids", "").orEmpty().split(",").filter { it.isNotBlank() }
                     .forEach { AlarmAlertActivity.cancelAlarm(context, it) }
                 AlarmRing.activeId?.let { AlarmRing.stopRing(context, it) }
+                HolidayNotifier.cancelAll(context)
                 if (!DataBackup.restore(context, text)) throw IllegalStateException("bad format")
 
                 BackupServiceHolder.shutdown()
@@ -10324,10 +10399,19 @@ fun SettingsScreen() {
                 autoSaveReceived = it; AppSettings.setAutoSaveReceivedFiles(context, it) } }
 
         SettingsSection(L.t("power")) {
-            SettingsToggle(L.t("power_screen"), backupScreenOnOnly) {
-                backupScreenOnOnly = it; AppSettings.setBackupScreenOnOnly(context, it) }
+            Text(L.t("beacon_interval"), fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(8.dp))
+            val beaconOptions = AppSettings.beaconIntervalOptions()
+            var expB by remember { mutableStateOf(false) }
+            ExposedDropdownMenuBox(expanded = expB, onExpandedChange = { expB = it }, modifier = Modifier.fillMaxWidth()) {
+                TextField(beaconOptions[beaconIntervalIdx.coerceIn(0, beaconOptions.lastIndex)], {}, readOnly = true,
+                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expB) },
+                    modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable))
+                ExposedDropdownMenu(expanded = expB, onDismissRequest = { expB = false }) {
+                    beaconOptions.forEachIndexed { i, o -> DropdownMenuItem(text = { Text(o) },
+                        onClick = { beaconIntervalIdx = i; AppSettings.setBeaconIntervalIndex(context, i); expB = false }) } } }
             Spacer(Modifier.height(6.dp))
-            Text(L.t("power_info"), fontSize = 11.sp, color = Color.Gray) }
+            Text(L.t("beacon_info"), fontSize = 11.sp, color = Color.Gray) }
 
         SettingsSection(L.t("security")) {
             SettingsToggle(L.t("sec_pin"), pinEnabled) { en ->
@@ -10443,7 +10527,7 @@ fun SettingsScreen() {
         text = { Text(L.t("reset_body")) },
         confirmButton = { TextButton(onClick = {
             AppSettings.resetAll(context)
-            checkIntervalIdx = 0; backupScreenOnOnly = false
+            checkIntervalIdx = 0; beaconIntervalIdx = 1
             alarmVibrate = true; alarmGradual = false
             backupNotify = true; backupServiceEnabled = true; updateIntervalIdx = 0
             chunkSizeKb = 8; autoSaveReceived = false
@@ -12130,6 +12214,14 @@ class WiFiDirectManager(private val context: Context) {
             else ctx.registerReceiver(receiver, f)
         } catch (_: Exception) {
         }
+        // Вещание приходит только при ИЗМЕНЕНИИ состояния. Если Direct уже включён —
+        // забираем последнее значение из sticky-вещания, иначе экран вечно пишет «выключено».
+        try {
+            val sticky = ctx.registerReceiver(null,
+                IntentFilter(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION))
+            if (sticky?.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1) ==
+                WifiP2pManager.WIFI_P2P_STATE_ENABLED) _isP2pEnabled.value = true
+        } catch (_: Exception) {}
     }
 
     fun unregisterReceiver(ctx: Context) {
@@ -12264,13 +12356,11 @@ fun SignalBars(level: Int, modifier: Modifier = Modifier) {
 @Composable
 fun BackupCommunicationScreen() {
     val context = LocalContext.current
+    var mgrTick by remember { mutableStateOf(0) }
+    val mgr = remember(mgrTick) { BackupServiceHolder.init(context); BackupServiceHolder.getManager() }
     LaunchedEffect(Unit) {
-        if (AppSettings.isBackupServiceEnabled(context)) {
-            BackupServiceHolder.init(context)
-            BackupCommunicationService.start(context)
-        }
+        if (AppSettings.isBackupServiceEnabled(context)) BackupCommunicationService.start(context)
     }
-    val mgr = remember { BackupServiceHolder.getManager() }
     val devices by (mgr?.devices?.collectAsState() ?: MutableStateFlow(emptyList<WifiP2pDevice>()).collectAsState())
     val isConnected by (mgr?.isConnected?.collectAsState() ?: MutableStateFlow(false).collectAsState())
     val isP2pEnabled by (mgr?.isP2pEnabled?.collectAsState() ?: MutableStateFlow(false).collectAsState())
@@ -12488,6 +12578,8 @@ fun BackupCommunicationScreen() {
             AppSettings.setBackupServiceEnabled(context, false) // чтобы сервис/onResume не подняли заново
             BackupCommunicationService.stop(context)            // убиваем foreground-сервис и его 30-сек цикл
             BackupServiceHolder.shutdown()                      // cleanup(): гасим поиск, receiver, scope
+            BackupServiceHolder.init(context)                   // сразу создаём живой менеджер — экран не умирает
+            mgrTick++                                           // переключаем экран на новый экземпляр
             Toast.makeText(context, L.t("backup_fg_off_toast"), Toast.LENGTH_SHORT).show()
         }, modifier = Modifier.fillMaxWidth().height(52.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Color.Red)) { Text(L.t("bk_disconnect"), fontSize = 16.sp) }
