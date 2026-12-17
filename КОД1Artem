@@ -1,7 +1,5 @@
 @file:Suppress("SpellCheckingInspection")
-
 package com.example.universalforchp
-
 import android.os.Vibrator
 import androidx.compose.ui.composed
 import android.media.MediaPlayer
@@ -3523,13 +3521,11 @@ object AppSettings {
     fun getChatAutoConnectMode(ctx: Context): Int = prefs(ctx).getInt("chat_auto_connect_mode", 0)
     fun setChatAutoConnectMode(ctx: Context, mode: Int) { prefs(ctx).edit().putInt("chat_auto_connect_mode", mode).apply() }
 }
-
 object ThemeState {
     val theme = MutableStateFlow(AppSettings.THEME_SYSTEM)
     fun init(ctx: Context) { theme.value = AppSettings.getTheme(ctx) }
     fun set(ctx: Context, v: Int) { theme.value = v; AppSettings.setTheme(ctx, v) }
 }
-
 // ==================== PIN Lockout ====================
 object PinLockout {
     private const val PREFS = "pin_lockout_state"
@@ -3546,9 +3542,7 @@ object PinLockout {
         val until = prefs(ctx).getLong(KEY_LOCK_UNTIL, 0L)
         return (until - System.currentTimeMillis()).coerceAtLeast(0L)
     }
-
     fun isLockedOut(ctx: Context): Boolean = getRemainingLockoutMs(ctx) > 0L
-
     /** Вызывается при неверном PIN. Каждый 3-й провал активирует блокировку. */
     fun registerFailedAttempt(ctx: Context) {
         val p = prefs(ctx)
@@ -3565,7 +3559,6 @@ object PinLockout {
             p.edit().putInt(KEY_FAILS, fails).apply()
         }
     }
-
     /** Вызывается при успешном PIN или биометрии. */
     fun resetOnSuccess(ctx: Context) {
         prefs(ctx).edit()
@@ -3575,7 +3568,6 @@ object PinLockout {
             .apply()
     }
 }
-
 object LegalState {
     val shouldShow = MutableStateFlow(false)
     fun open() { shouldShow.value = true }
